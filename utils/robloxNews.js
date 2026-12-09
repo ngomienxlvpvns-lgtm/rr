@@ -4,16 +4,17 @@ const crypto = require('crypto');
 const { EmbedBuilder } = require('discord.js');
 
 const NEWS_FILE = path.join(__dirname, '..', 'roblox_news.json');
-const POLL_INTERVAL_MS = 15 * 60 * 1000; // Quét mỗi 15 phút
-const MIN_PLAYERS = 1000; // Mốc 1.000 người chơi
+const POLL_INTERVAL_MS = 15 * 60 * 1000; // Quét & search thêm game mỗi 15 phút
+const MIN_PLAYERS = 1000; // Mốc >= 1.000 người chơi
 
 let pollTimer = null;
+let isPolling = false;
 
 function createDefaultStore() {
     return {
         guildChannels: {},   // { [guildId]: channelId }
         notifiedByGuild: {}, // { [guildId]: number[] } - universeId đã báo riêng cho từng server
-        discoveredGames: {}  // { [universeId]: { universeId, name, creatorName, playing, visits, rootPlaceId, created, iconUrl, isNewHit, discoveredAt } }
+        discoveredGames: {}  // { [universeId]: { universeId, name, creatorName, playing, visits, rootPlaceId, created, iconUrl, isNewHit, discoveredAt, lastSeenAt } }
     };
 }
 
@@ -47,7 +48,6 @@ function loadNewsData() {
 }
 
 function saveNewsData(data) {
-    // Giữ tối đa 500 game mới nhất trong kho lưu trữ chung để file JSON gọn nhẹ
     const rawGames =
         data && typeof data.discoveredGames === 'object' && data.discoveredGames !== null
             ? Object.values(data.discoveredGames)
@@ -135,6 +135,7 @@ function extractUniverseIdsFromPayload(payload, collector = new Set()) {
     return collector;
 }
 
+// Search thêm danh sách game nổi / mới từ Explore API
 async function fetchTrendingAndNewUniverseIds() {
     const ids = new Set();
     const sessionId = crypto.randomUUID();
@@ -144,9 +145,7 @@ async function fetchTrendingAndNewUniverseIds() {
             `https://apis.roblox.com/explore-api/v1/get-sorts` +
             `?sessionId=${encodeURIComponent(sessionId)}&device=computer&country=all`;
         const sortsRes = await fetch(sortsUrl, {
-            headers: {
-                'User-Agent': 'Mozilla/5.0'
-            }
+            headers: { 'User-Agent': 'Mozilla/5.0' }
         });
 
         if (sortsRes.ok) {
@@ -159,7 +158,7 @@ async function fetchTrendingAndNewUniverseIds() {
                     ? sortsJson.data
                     : [];
 
-            for (const sort of sortsList.slice(0, 8)) {
+            for (const sort of sortsList.slice(0, 10)) {
                 const sortId = sort?.sortId || sort?.id;
                 if (!sortId) continue;
 
@@ -177,16 +176,16 @@ async function fetchTrendingAndNewUniverseIds() {
             }
         }
     } catch (err) {
-        console.error('[RobloxNews] Lỗi lấy danh sách game nổi/mới:', err.message || err);
+        console.error('[RobloxNews] Lỗi search thêm game mới/nổi:', err.message || err);
     }
 
-    return Array.from(ids).slice(0, 50);
+    return Array.from(ids).slice(0, 60);
 }
 
 async function fetchGamesMetadata(universeIds) {
     if (!universeIds.length) return [];
 
-    const chunk = universeIds.slice(0, 35);
+    const chunk = universeIds.slice(0, 40);
     const gamesUrl = `https://games.roblox.com/v1/games?universeIds=${chunk.join(',')}`;
     const thumbsUrl = `https://thumbnails.roblox.com/v1/games/icons?universeIds=${chunk.join(',')}&size=512x512&format=Png&isCircular=false`;
 
@@ -269,7 +268,9 @@ async function dispatchToGuilds(client, store, gamesToSend) {
             store.notifiedByGuild[guildId] = [];
         }
         const notifiedSet = new Set(store.notifiedByGuild[guildId].map(Number));
-        const pendingForGuild = gamesToSend.filter(g => !notifiedSet.has(Number(g.universeId))).slice(0, 5);
+        const pendingForGuild = gamesToSend
+            .filter(g => !notifiedSet.has(Number(g.universeId)))
+            .slice(0, 5);
 
         if (!pendingForGuild.length) continue;
 
@@ -293,90 +294,96 @@ async function dispatchToGuilds(client, store, gamesToSend) {
 }
 
 async function checkAndPostRobloxNews(client, { initialSilentSeed = false } = {}) {
-    const store = loadNewsData();
-    const activeChannels = Object.entries(store.guildChannels).filter(([, chId]) => Boolean(chId));
-    if (activeChannels.length === 0) return;
+    if (isPolling) return;
+    isPolling = true;
 
-    const candidateIds = await fetchTrendingAndNewUniverseIds();
-    if (!candidateIds.length) {
-        console.log('[RobloxNews] Không lấy được danh sách game từ Explore API.');
-        return;
-    }
+    try {
+        const store = loadNewsData();
+        const activeChannels = Object.entries(store.guildChannels).filter(([, chId]) => Boolean(chId));
+        if (activeChannels.length === 0) return;
 
-    const games = await fetchGamesMetadata(candidateIds);
-    const newlyAddedToStore = [];
-    let storeDirty = false;
-
-    for (const g of games) {
-        const isNewHit = isRecentlyCreated(g.created, 45) && g.playing >= MIN_PLAYERS;
-        const isPopular = g.playing >= MIN_PLAYERS;
-        if (!isNewHit && !isPopular) continue;
-
-        const key = String(g.universeId);
-        const alreadyInStore = Boolean(store.discoveredGames[key]);
-
-        store.discoveredGames[key] = {
-            ...g,
-            isNewHit,
-            discoveredAt: alreadyInStore ? store.discoveredGames[key].discoveredAt : Date.now(),
-            lastSeenAt: Date.now()
-        };
-        storeDirty = true;
-
-        if (!alreadyInStore) {
-            newlyAddedToStore.push(store.discoveredGames[key]);
+        const candidateIds = await fetchTrendingAndNewUniverseIds();
+        if (!candidateIds.length) {
+            console.log('[RobloxNews] Không search thêm được danh sách game mới từ Explore API.');
+            return;
         }
-    }
 
-    console.log(
-        `[RobloxNews] Quét ${games.length} game, lưu kho ${Object.keys(store.discoveredGames).length} game (mới thêm: ${newlyAddedToStore.length}).`
-    );
+        const games = await fetchGamesMetadata(candidateIds);
+        const newlyAddedToStore = [];
+        let storeDirty = false;
 
-    if (initialSilentSeed) {
-        // Seed xong thì đánh dấu đã biết cho các server hiện tại để tránh bắn ồ ạt lúc mới bật
-        for (const [guildId] of activeChannels) {
-            if (!Array.isArray(store.notifiedByGuild[guildId])) {
-                store.notifiedByGuild[guildId] = [];
+        for (const g of games) {
+            const isNewHit = isRecentlyCreated(g.created, 45) && g.playing >= MIN_PLAYERS;
+            const isPopular = g.playing >= MIN_PLAYERS;
+            if (!isNewHit && !isPopular) continue;
+
+            const key = String(g.universeId);
+            const alreadyInStore = Boolean(store.discoveredGames[key]);
+
+            store.discoveredGames[key] = {
+                ...g,
+                isNewHit,
+                discoveredAt: alreadyInStore ? store.discoveredGames[key].discoveredAt : Date.now(),
+                lastSeenAt: Date.now()
+            };
+            storeDirty = true;
+
+            if (!alreadyInStore) {
+                newlyAddedToStore.push(store.discoveredGames[key]);
             }
-            const set = new Set(store.notifiedByGuild[guildId].map(Number));
-            for (const uid of Object.keys(store.discoveredGames).map(Number)) {
-                set.add(uid);
-            }
-            store.notifiedByGuild[guildId] = Array.from(set).slice(-500);
         }
-        saveNewsData(store);
-        return;
-    }
 
-    // Nếu có server mới vừa bật channel mà chưa từng nhận tin nào trong kho chung, gửi sẵn top 3 game mới nhất trong kho cho server đó
-    for (const [guildId, channelId] of activeChannels) {
-        const guildHistory = Array.isArray(store.notifiedByGuild[guildId]) ? store.notifiedByGuild[guildId] : [];
-        if (guildHistory.length === 0 && Object.keys(store.discoveredGames).length > 0) {
-            const latestFromStore = getStoredGames().slice(0, 3);
-            try {
-                const ch = await client.channels.fetch(channelId).catch(() => null);
-                if (ch && ch.isTextBased()) {
-                    const set = new Set();
-                    for (const game of latestFromStore) {
-                        await ch.send({ embeds: [buildGameNewsEmbed(game)] });
-                        set.add(Number(game.universeId));
-                        storeDirty = true;
-                    }
-                    store.notifiedByGuild[guildId] = Array.from(set).slice(-500);
+        console.log(
+            `[RobloxNews] Search ${games.length} game, kho chung hiện có ${Object.keys(store.discoveredGames).length} game (mới thêm: ${newlyAddedToStore.length}).`
+        );
+
+        if (initialSilentSeed) {
+            for (const [guildId] of activeChannels) {
+                if (!Array.isArray(store.notifiedByGuild[guildId])) {
+                    store.notifiedByGuild[guildId] = [];
                 }
-            } catch (err) {
-                console.error(`[RobloxNews] Lỗi gửi kho lưu trữ cho guild ${guildId}:`, err.message || err);
+                const set = new Set(store.notifiedByGuild[guildId].map(Number));
+                for (const uid of Object.keys(store.discoveredGames).map(Number)) {
+                    set.add(uid);
+                }
+                store.notifiedByGuild[guildId] = Array.from(set).slice(-500);
+            }
+            saveNewsData(store);
+            return;
+        }
+
+        // Server nào mới setup channel mà chưa có lịch sử thì lấy sẵn 5 game mới nhất từ kho chung
+        for (const [guildId, channelId] of activeChannels) {
+            const guildHistory = Array.isArray(store.notifiedByGuild[guildId]) ? store.notifiedByGuild[guildId] : [];
+            if (guildHistory.length === 0 && Object.keys(store.discoveredGames).length > 0) {
+                const latestFromStore = getStoredGames().slice(0, 5);
+                try {
+                    const ch = await client.channels.fetch(channelId).catch(() => null);
+                    if (ch && ch.isTextBased()) {
+                        const set = new Set();
+                        for (const game of latestFromStore) {
+                            await ch.send({ embeds: [buildGameNewsEmbed(game)] });
+                            set.add(Number(game.universeId));
+                            storeDirty = true;
+                        }
+                        store.notifiedByGuild[guildId] = Array.from(set).slice(-500);
+                    }
+                } catch (err) {
+                    console.error(`[RobloxNews] Lỗi gửi kho lưu trữ cho guild ${guildId}:`, err.message || err);
+                }
             }
         }
-    }
 
-    if (newlyAddedToStore.length > 0) {
-        const dispatched = await dispatchToGuilds(client, store, newlyAddedToStore);
-        if (dispatched) storeDirty = true;
-    }
+        if (newlyAddedToStore.length > 0) {
+            const dispatched = await dispatchToGuilds(client, store, newlyAddedToStore);
+            if (dispatched) storeDirty = true;
+        }
 
-    if (storeDirty) {
-        saveNewsData(store);
+        if (storeDirty) {
+            saveNewsData(store);
+        }
+    } finally {
+        isPolling = false;
     }
 }
 
@@ -384,7 +391,7 @@ function startRobloxNews(client) {
     if (pollTimer) clearInterval(pollTimer);
     setTimeout(() => checkAndPostRobloxNews(client, { initialSilentSeed: true }), 6000);
     pollTimer = setInterval(() => checkAndPostRobloxNews(client, { initialSilentSeed: false }), POLL_INTERVAL_MS);
-    console.log(`Đã bật tự động cập nhật & lưu trữ tin tức game Roblox dùng chung (mốc >= ${MIN_PLAYERS} người chơi)!`);
+    console.log(`Đã bật tự động search & lưu trữ tin tức game Roblox mới/nổi (mốc >= ${MIN_PLAYERS} người chơi)!`);
 }
 
 module.exports = {
