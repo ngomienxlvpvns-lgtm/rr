@@ -2,7 +2,9 @@ const { Client, GatewayIntentBits, REST, Routes, Collection } = require('discord
 const { getVoiceConnection } = require('@discordjs/voice');
 const fs = require('fs');
 const path = require('path');
+const { startRobloxNews } = require('./utils/robloxNews');
 const express = require('express');
+const { startOsuDailyScheduler } = require('./utils/osuDaily');
 require('dotenv').config();
 
 const { loadData } = require('./utils/storage');
@@ -50,6 +52,8 @@ client.once('clientReady', async () => {
     try {
         await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commandsData });
         console.log(`Đã đăng nhập ${client.user.tag} và cập nhật ${commandsData.length} lệnh Slash thành công!`);
+        startRobloxNews(client);
+        startOsuDailyScheduler(client);
     } catch (err) {
         console.error('Lỗi đăng ký lệnh:', err);
     }
