@@ -17,10 +17,9 @@ module.exports = {
         setNewsChannel(interaction.guildId, channel.id);
 
         await interaction.reply({
-            content: `✅ Đã cài đặt <#${channel.id}> để tự động cập nhật tin tức game Roblox mới & đang nổi!`
+            content: `✅ Đã cài đặt <#${channel.id}> để tự động cập nhật tin tức game Roblox mới & đang nổi (mốc >= 1.000 người chơi)!`
         });
 
-        // Quét thử ngay một lượt để cập nhật nếu có game nổi bật
         checkAndPostRobloxNews(interaction.client, { initialSilentSeed: false }).catch(() => {});
     }
 };
