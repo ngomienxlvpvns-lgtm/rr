@@ -88,6 +88,43 @@ function getOsuDailyChannel(guildId) {
     return store.guildChannels[guildId] || null;
 }
 
+function formatRelativeAge(isoString) {
+    if (!isoString) return null;
+    const ts = new Date(isoString).getTime();
+    if (Number.isNaN(ts)) return null;
+
+    const diffMs = Math.max(0, Date.now() - ts);
+    const days = Math.floor(diffMs / (24 * 60 * 60 * 1000));
+
+    if (days < 1) return 'hôm nay';
+    if (days < 30) return `${days} ngày trước`;
+    const months = Math.floor(days / 30);
+    if (months < 12) return `${months} tháng trước`;
+    const years = Math.floor(days / 365);
+    return `${years} năm trước`;
+}
+
+function formatReleaseInfo(item) {
+    const chosenIso = item.rankedDate || item.submittedDate || item.lastUpdated || null;
+    const labelPrefix = item.rankedDate
+        ? 'Ranked'
+        : item.submittedDate
+            ? 'Ra mắt'
+            : 'Cập nhật';
+
+    if (!chosenIso) return 'Không rõ thời gian';
+    const d = new Date(chosenIso);
+    if (Number.isNaN(d.getTime())) return 'Không rõ thời gian';
+
+    const dateStr = d.toLocaleDateString('vi-VN', {
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric'
+    });
+    const rel = formatRelativeAge(chosenIso);
+    return rel ? `${labelPrefix}: **${dateStr}** (${rel})` : `${labelPrefix}: **${dateStr}**`;
+}
+
 async function getOsuAccessToken() {
     const now = Date.now();
     if (tokenCache.accessToken && now < tokenCache.expiresAt - 60_000) {
@@ -168,6 +205,9 @@ async function searchBeatmapsOverFiveStars() {
             creator: bms.creator,
             status: bms.status,
             bpm: bms.bpm,
+            rankedDate: bms.ranked_date || null,
+            submittedDate: bms.submitted_date || null,
+            lastUpdated: bms.last_updated || null,
             maxStar: Number(topDiff.difficulty_rating),
             diffName: topDiff.version,
             diffCountOver5: overFiveMaps.length,
@@ -192,7 +232,6 @@ async function refreshBeatmapPool(store) {
             mapById.set(Number(item.id), item);
         }
 
-        // Xáo trộn nhẹ để mỗi ngày phân phối đều các bài > 5 sao
         const merged = Array.from(mapById.values());
         for (let i = merged.length - 1; i > 0; i--) {
             const j = Math.floor(Math.random() * (i + 1));
@@ -215,7 +254,8 @@ function buildDailyBeatmapEmbed(item, index, totalInBatch) {
         .addFields(
             { name: 'Star Rating (Max > 5★)', value: `⭐ **${item.maxStar.toFixed(2)}★** (${item.diffName})`, inline: true },
             { name: 'Mapper', value: item.creator || 'Unknown', inline: true },
-            { name: 'BPM / Status', value: `${item.bpm || '?'} BPM • \`${item.status || 'ranked'}\``, inline: true }
+            { name: 'BPM / Status', value: `${item.bpm || '?'} BPM • \`${item.status || 'ranked'}\``, inline: true },
+            { name: 'Thời gian ra mắt / Ranked', value: formatReleaseInfo(item), inline: false }
         )
         .setFooter({ text: `osu! Daily (> 5★) • Có ${item.diffCountOver5} diff > 5★` })
         .setTimestamp();
@@ -227,7 +267,6 @@ function buildDailyBeatmapEmbed(item, index, totalInBatch) {
     return embed;
 }
 
-// Gửi tối đa 5 bài cho 1 guild nếu đã đủ 24 giờ (hoặc forceNow = true khi mới setup lần đầu)
 async function sendDailyBatchToGuild(client, store, guildId, { forceNow = false } = {}) {
     const channelId = store.guildChannels[guildId];
     if (!channelId) return false;
@@ -249,7 +288,6 @@ async function sendDailyBatchToGuild(client, store, guildId, { forceNow = false 
 
     let candidates = (store.pool || []).filter(item => !sentSet.has(Number(item.id)));
 
-    // Nếu đã gửi hết kho thì reset lịch sử gửi của guild này để xoay vòng lại từ kho chung
     if (candidates.length < BATCH_SIZE && (store.pool || []).length >= BATCH_SIZE) {
         sentSet.clear();
         candidates = [...store.pool];
@@ -314,7 +352,6 @@ async function setupGuildOsuDailyNow(client, guildId, channelId) {
 
 function startOsuDailyScheduler(client) {
     if (loopTimer) clearInterval(loopTimer);
-    // Kiểm tra mỗi 30 phút xem guild nào đã đủ 24 giờ kể từ lần gửi trước
     setTimeout(() => runOsuDailyTick(client), 8000);
     loopTimer = setInterval(() => runOsuDailyTick(client), 30 * 60 * 1000);
     console.log('Đã bật lịch osu! Daily (tự động tìm beatmap > 5★, mỗi 24h gửi 5 bài)!');
