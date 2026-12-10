@@ -131,13 +131,66 @@ async function fetchFromGoogleEndpoint(cleanText, targetLang, clientParam) {
     return { translated: translated || cleanText, detectedLang };
 }
 
+function matchesExpectedScript(text, targetLang) {
+    const str = String(text || '').trim();
+    if (!str) return false;
+
+    if (targetLang === 'ko') {
+        return /[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/.test(str);
+    }
+    if (targetLang === 'ja') {
+        return /[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/.test(str);
+    }
+    if (targetLang === 'zh-CN' || targetLang === 'zh-TW') {
+        return /[\u4E00-\u9FFF]/.test(str);
+    }
+    if (targetLang === 'th') {
+        return /[\u0E00-\u0E7F]/.test(str);
+    }
+    return true;
+}
+
+async function fetchFromGoogleEndpoint(cleanText, targetLang, clientParam, sourceLang = 'auto') {
+    const url =
+        `https://translate.googleapis.com/translate_a/single` +
+        `?client=${encodeURIComponent(clientParam)}` +
+        `&sl=${encodeURIComponent(sourceLang)}&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(cleanText)}`;
+
+    const res = await fetch(url, {
+        headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            'Accept': 'application/json,text/plain,*/*'
+        }
+    });
+
+    if (!res.ok) {
+        const err = new Error(`TRANSLATE_HTTP_${res.status}`);
+        err.status = res.status;
+        throw err;
+    }
+
+    const data = await res.json();
+    if (!Array.isArray(data) || !Array.isArray(data[0])) {
+        throw new Error('TRANSLATE_INVALID_RESPONSE');
+    }
+
+    const translated = data[0]
+        .map(part => (Array.isArray(part) ? part[0] : ''))
+        .filter(Boolean)
+        .join('');
+
+    const detectedLang = typeof data[2] === 'string' ? data[2] : sourceLang;
+    return { translated: translated || cleanText, detectedLang };
+}
+
 async function translateText(text, targetLang = 'vi') {
     const cleanText = String(text || '').trim();
+    const cleanTarget = String(targetLang || 'vi').trim();
     if (!cleanText) {
         return { translated: '', detectedLang: 'auto' };
     }
 
-    const cacheKey = `${targetLang}::${cleanText.toLowerCase()}`;
+    const cacheKey = `v2::${cleanTarget}::${cleanText.toLowerCase()}`;
     const cached = getCachedTranslation(cacheKey);
     if (cached) {
         return cached;
@@ -156,18 +209,36 @@ async function translateText(text, targetLang = 'vi') {
 
     const clients = ['gtx', 'dict-chrome-ex', 'webapp'];
     let lastErr = null;
+    let fallbackResult = null;
 
     for (const clientParam of clients) {
         try {
-            const result = await fetchFromGoogleEndpoint(cleanText, targetLang, clientParam);
-            setCachedTranslation(cacheKey, result);
-            return result;
+            const result = await fetchFromGoogleEndpoint(cleanText, cleanTarget, clientParam, 'auto');
+            if (matchesExpectedScript(result.translated, cleanTarget)) {
+                setCachedTranslation(cacheKey, result);
+                return result;
+            }
+            fallbackResult = result;
+
+            // Thử ép nguồn 'vi' nếu chữ có dấu tiếng Việt nhưng bị đoán nhầm
+            if (/[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(cleanText)) {
+                const viRetry = await fetchFromGoogleEndpoint(cleanText, cleanTarget, clientParam, 'vi');
+                if (matchesExpectedScript(viRetry.translated, cleanTarget)) {
+                    setCachedTranslation(cacheKey, viRetry);
+                    return viRetry;
+                }
+            }
         } catch (err) {
             lastErr = err;
             if (err.status === 429) {
                 await sleep(1200);
             }
         }
+    }
+
+    if (fallbackResult) {
+        setCachedTranslation(cacheKey, fallbackResult);
+        return fallbackResult;
     }
 
     throw lastErr || new Error('TRANSLATE_FAILED');
