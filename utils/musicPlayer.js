@@ -30,6 +30,12 @@ function getGuildQueue(guildId) {
     return guildQueues.get(guildId) || null;
 }
 
+function bumpStateGeneration(state) {
+    if (!state) return 0;
+    state._generation = (Number(state._generation) || 0) + 1;
+    return state._generation;
+}
+
 function resolveYtDlpBinary() {
     if (process.platform === 'win32') {
         const localExe = path.join(__dirname, '..', 'yt-dlp.exe');
@@ -483,9 +489,6 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trac
     };
 }
 
-/**
- * Ping người khởi tạo/điều khiển khi không tìm thấy voice channel hoặc thiếu role/quyền vào voice
- */
 async function notifyControllerMissingVoiceOrRole(state, reasonText) {
     if (!state || state._notifiedMissingVoice) return;
     state._notifiedMissingVoice = true;
@@ -598,9 +601,6 @@ async function restoreHomeVoiceChannel(guild, state) {
     }
 }
 
-/**
- * Gắn listener theo dõi nếu bot bị move sang voice khác hoặc bị kéo khỏi voice gốc
- */
 function attachVoiceMoveGuard(client) {
     if (voiceGuardAttached || !client) return;
     voiceGuardAttached = true;
@@ -621,22 +621,17 @@ function attachVoiceMoveGuard(client) {
 
         if (!targetChannelId) return;
 
-        // Bot bị move sang voice channel khác
         if (newState.channelId && newState.channelId !== targetChannelId) {
             await restoreHomeVoiceChannel(guild, state).catch(() => {});
             return;
         }
 
-        // Bot bị đá/rời voice khi đang bật chế độ 24/24
         if (!newState.channelId && state.stay247) {
             await restoreHomeVoiceChannel(guild, state).catch(() => {});
         }
     });
 }
 
-/**
- * Bật/tắt chế độ treo voice 24/24 tại voice hiện tại hoặc voice chỉ định
- */
 async function setStay247(interaction, enabled, targetChannel = null) {
     const guild = interaction.guild;
     if (!guild) {
@@ -687,6 +682,7 @@ async function setStay247(interaction, enabled, targetChannel = null) {
             controllerUserId: interaction.user.id,
             homeChannelId: voiceChannel.id,
             stay247: true,
+            _generation: 0,
             _manualStopping: false,
             _notifiedMissingVoice: false,
             _cleanup: null
@@ -745,6 +741,8 @@ async function playNext(guildId, { forceAdvance = false } = {}) {
     const state = guildQueues.get(guildId);
     if (!state || state._manualStopping) return;
 
+    const gen = state._generation || 0;
+
     if (state._cleanup) {
         state._cleanup();
         state._cleanup = null;
@@ -763,6 +761,8 @@ async function playNext(guildId, { forceAdvance = false } = {}) {
         nextTrack = state.queue.shift() || null;
     }
 
+    if (state._generation !== gen) return;
+
     if (!nextTrack) {
         state.current = null;
         if (state.textChannel && state.textChannel.isTextBased()) {
@@ -778,12 +778,22 @@ async function playNext(guildId, { forceAdvance = false } = {}) {
             await entersState(state.connection, VoiceConnectionStatus.Ready, 15_000);
         }
 
+        if (state._generation !== gen) return;
+
         const ytdlpBin = await ensureYtDlpReady();
+        if (state._generation !== gen) return;
+
         const { stream, cleanup } = createStreamFromQuery(
             nextTrack.streamSource,
             ytdlpBin,
             nextTrack
         );
+
+        if (state._generation !== gen) {
+            cleanup();
+            return;
+        }
+
         state._cleanup = cleanup;
 
         const resource = createAudioResource(stream, {
@@ -805,6 +815,7 @@ async function playNext(guildId, { forceAdvance = false } = {}) {
             ).catch(() => {});
         }
     } catch (err) {
+        if (state._generation !== gen) return;
         console.error('[Music] Lỗi phát bài:', err.message || err);
         if (state._cleanup) {
             state._cleanup();
@@ -821,7 +832,6 @@ async function ensureGuildMusicState(interaction) {
 
     let state = guildQueues.get(interaction.guildId);
 
-    // Ưu tiên voice đang treo 24/24 nếu có; nếu chưa có thì dùng voice của người gọi lệnh
     const targetVoiceChannel =
         (state?.stay247 && state?.homeChannelId
             ? interaction.guild.channels.cache.get(state.homeChannelId) ||
@@ -853,6 +863,7 @@ async function ensureGuildMusicState(interaction) {
             controllerUserId: interaction.user.id,
             homeChannelId: targetVoiceChannel.id,
             stay247: false,
+            _generation: 0,
             _manualStopping: false,
             _notifiedMissingVoice: false,
             _cleanup: null
@@ -873,7 +884,6 @@ async function ensureGuildMusicState(interaction) {
         state.textChannel = interaction.channel;
         state._manualStopping = false;
 
-        // Nếu chưa bật 24/24 thì cập nhật controllerUserId thành người gọi lệnh mới
         if (!state.stay247) {
             state.controllerUserId = interaction.user.id;
             state.homeChannelId = targetVoiceChannel.id;
@@ -897,6 +907,8 @@ async function enqueueAndPlay(interaction, track) {
     const { state, error } = await ensureGuildMusicState(interaction);
     if (error) return error;
 
+    const gen = state._generation || 0;
+
     const enrichedTrack = {
         ...track,
         requesterId: interaction.user.id,
@@ -906,7 +918,7 @@ async function enqueueAndPlay(interaction, track) {
     const wasIdle = !state.current && state.queue.length === 0;
     state.queue.push(enrichedTrack);
 
-    if (wasIdle) {
+    if (wasIdle && state._generation === gen) {
         await playNext(interaction.guildId, { forceAdvance: true });
         return `▶️ Đã thêm và đang phát trong <#${state.homeChannelId}>: **${enrichedTrack.title}** (bởi <@${interaction.user.id}>)`;
     }
@@ -922,6 +934,8 @@ async function enqueueManyAndPlay(interaction, tracks, playlistTitle = 'Spotify 
     const { state, error } = await ensureGuildMusicState(interaction);
     if (error) return error;
 
+    const gen = state._generation || 0;
+
     const enrichedTracks = tracks.map(t => ({
         ...t,
         requesterId: interaction.user.id,
@@ -931,7 +945,7 @@ async function enqueueManyAndPlay(interaction, tracks, playlistTitle = 'Spotify 
     const wasIdle = !state.current && state.queue.length === 0;
     state.queue.push(...enrichedTracks);
 
-    if (wasIdle) {
+    if (wasIdle && state._generation === gen) {
         await playNext(interaction.guildId, { forceAdvance: true });
         return `📑 Đã thêm **${enrichedTracks.length} bài** từ **${playlistTitle}** và đang phát tại <#${state.homeChannelId}>: **${enrichedTracks[0].title}** (bởi <@${interaction.user.id}>)`;
     }
@@ -977,11 +991,13 @@ function handleStopCommand(guildId, userId) {
         };
     }
 
-    const clearedOnly = stopAndLeave(guildId, { force: false });
+    const stayActive = Boolean(state.stay247);
+    stopAndLeave(guildId, { force: false });
+
     return {
         status: 'stopped',
-        stayedInVoice: Boolean(state.stay247),
-        clearedOnly
+        stayedInVoice: stayActive,
+        clearedOnly: stayActive
     };
 }
 
@@ -989,23 +1005,22 @@ function stopAndLeave(guildId, { force = false } = {}) {
     const state = guildQueues.get(guildId);
     if (!state) return false;
 
-    // Xóa toàn bộ nhạc và dừng luồng phát hiện tại
-    state.queue = [];
-    state.current = null;
-    state.skipVotes.clear();
-    state.stopVotes.clear();
-
-    if (state._cleanup) {
-        state._cleanup();
-        state._cleanup = null;
-    }
-
-    try { state.player.stop(true); } catch {}
-
-    // Nếu stay 24/24 đang bật và không ép rời phòng: chỉ xóa nhạc, giữ nguyên voice
     if (state.stay247 && !force) {
+        bumpStateGeneration(state);
+        state.queue.splice(0, state.queue.length);
+        state.current = null;
+        state.skipVotes.clear();
+        state.stopVotes.clear();
+
+        if (state._cleanup) {
+            state._cleanup();
+            state._cleanup = null;
+        }
+
+        try { state.player.stop(true); } catch {}
+
         state._manualStopping = false;
-        if (state.homeChannelId && state.connection && state.client) {
+        if (state.homeChannelId && state.client) {
             const guild = state.client.guilds.cache.get(guildId);
             if (guild) {
                 restoreHomeVoiceChannel(guild, state).catch(() => {});
@@ -1014,25 +1029,10 @@ function stopAndLeave(guildId, { force = false } = {}) {
         return true;
     }
 
-    // Nếu stay 24/24 đang tắt hoặc ép rời: mới thoát hẳn voice và xóa state
+    bumpStateGeneration(state);
     state._manualStopping = true;
     state.stay247 = false;
-    try { state.connection?.destroy(); } catch {}
-    guildQueues.delete(guildId);
-    return true;
-}
-
-function stopAndLeave(guildId, { force = false } = {}) {
-    const state = guildQueues.get(guildId);
-    if (!state) return false;
-
-    if (state.stay247 && !force) {
-        return false;
-    }
-
-    state._manualStopping = true;
-    state.stay247 = false;
-    state.queue = [];
+    state.queue.splice(0, state.queue.length);
     state.current = null;
     state.skipVotes.clear();
     state.stopVotes.clear();
