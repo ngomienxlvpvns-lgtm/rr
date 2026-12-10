@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
+const { promisify } = require('util');
 const {
     joinVoiceChannel,
     createAudioPlayer,
@@ -12,8 +13,14 @@ const {
 } = require('@discordjs/voice');
 const ffmpegPath = require('ffmpeg-static');
 
+const execFileAsync = promisify(execFile);
+
 const VOTE_THRESHOLD = 2;
+const LINUX_YTDLP_PATH = '/tmp/yt-dlp';
+const LINUX_YTDLP_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux';
+
 const guildQueues = new Map();
+let downloadingYtDlpPromise = null;
 
 function getGuildQueue(guildId) {
     return guildQueues.get(guildId) || null;
@@ -28,20 +35,58 @@ function resolveYtDlpBinary() {
         return 'yt-dlp.exe';
     }
 
-    // Trên Linux (Render)
-    const tmpBin = '/tmp/yt-dlp';
-    if (fs.existsSync(tmpBin)) {
-        return tmpBin;
+    if (fs.existsSync(LINUX_YTDLP_PATH)) {
+        return LINUX_YTDLP_PATH;
     }
+
     return 'yt-dlp';
 }
 
-function createStreamFromQuery(queryOrUrl) {
+async function ensureYtDlpReady() {
+    if (process.platform === 'win32') {
+        return resolveYtDlpBinary();
+    }
+
+    if (fs.existsSync(LINUX_YTDLP_PATH)) {
+        try {
+            fs.chmodSync(LINUX_YTDLP_PATH, 0o755);
+            return LINUX_YTDLP_PATH;
+        } catch {}
+    }
+
+    try {
+        await execFileAsync('yt-dlp', ['--version']);
+        return 'yt-dlp';
+    } catch {}
+
+    if (!downloadingYtDlpPromise) {
+        downloadingYtDlpPromise = (async () => {
+            console.log('[Music] Đang tải yt-dlp cho Linux về /tmp/yt-dlp...');
+            const res = await fetch(LINUX_YTDLP_URL, {
+                headers: { 'User-Agent': 'Mozilla/5.0' }
+            });
+            if (!res.ok) {
+                throw new Error(`Không tải được yt-dlp_linux (HTTP ${res.status})`);
+            }
+            const arrayBuf = await res.arrayBuffer();
+            const tmpDownload = `${LINUX_YTDLP_PATH}.download`;
+            fs.writeFileSync(tmpDownload, Buffer.from(arrayBuf));
+            fs.chmodSync(tmpDownload, 0o755);
+            fs.renameSync(tmpDownload, LINUX_YTDLP_PATH);
+            console.log('[Music] Đã cài xong /tmp/yt-dlp!');
+            return LINUX_YTDLP_PATH;
+        })().finally(() => {
+            downloadingYtDlpPromise = null;
+        });
+    }
+
+    return downloadingYtDlpPromise;
+}
+
+function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary()) {
     const target = /^https?:\/\//i.test(queryOrUrl)
         ? queryOrUrl
         : `ytsearch1:${queryOrUrl}`;
-
-    const ytdlpBin = resolveYtDlpBinary();
 
     const ytdlp = spawn(ytdlpBin, [
         '-f', 'bestaudio/best',
@@ -159,7 +204,8 @@ async function playNext(guildId, { forceAdvance = false } = {}) {
     try {
         await entersState(state.connection, VoiceConnectionStatus.Ready, 15_000);
 
-        const { stream, cleanup } = createStreamFromQuery(nextTrack.streamSource);
+        const ytdlpBin = await ensureYtDlpReady();
+        const { stream, cleanup } = createStreamFromQuery(nextTrack.streamSource, ytdlpBin);
         state._cleanup = cleanup;
 
         const resource = createAudioResource(stream, {
