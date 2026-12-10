@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
 const { promisify } = require('util');
+const { PassThrough } = require('stream');
 const {
     joinVoiceChannel,
     createAudioPlayer,
@@ -84,35 +85,17 @@ async function ensureYtDlpReady() {
     return downloadingYtDlpPromise;
 }
 
-function buildStreamTarget(queryOrUrl) {
-    if (/^https?:\/\//i.test(queryOrUrl)) {
-        return queryOrUrl;
-    }
-    const cleaned = queryOrUrl
-        .replace(/^(ytsearch\d*:|scsearch\d*:)/i, '')
-        .trim();
-    return `scsearch1:${cleaned || queryOrUrl}`;
-}
-
-function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary()) {
-    const target = buildStreamTarget(queryOrUrl);
-    const isYouTube = /(?:youtube\.com|youtu\.be)/i.test(target);
-
+function runYtDlpToFfmpeg(ytdlpBin, target, extraArgs, outStream, onDone) {
     const args = [
         '-f', 'ba/b',
         '-o', '-',
         '--no-playlist',
-        '--no-warnings'
+        '--no-warnings',
+        ...extraArgs,
+        target
     ];
 
-    if (isYouTube) {
-        args.push('--extractor-args', 'youtube:player_client=tv_embedded,mweb,web');
-    }
-
-    args.push(target);
-
     const ytdlp = spawn(ytdlpBin, args);
-
     const ffmpeg = spawn(ffmpegPath || 'ffmpeg', [
         '-i', 'pipe:0',
         '-analyzeduration', '0',
@@ -133,34 +116,157 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary()) {
         if (msg) console.error('[Music][ffmpeg]', msg);
     });
 
-    ytdlp.on('close', code => {
-        if (code !== 0 && code !== null) {
-            console.error(`[Music][yt-dlp exit ${code}]`, ytdlpErr.trim());
-        }
-    });
-
     ytdlp.stdout.on('error', () => {});
     ffmpeg.stdin.on('error', () => {});
     ffmpeg.stdout.on('error', () => {});
+    outStream.on('error', () => {});
 
     ytdlp.stdout.pipe(ffmpeg.stdin);
+    ffmpeg.stdout.pipe(outStream, { end: false });
+
+    let finished = false;
+    const finish = (ok, errText = '') => {
+        if (finished) return;
+        finished = true;
+        try { ffmpeg.stdout.unpipe(outStream); } catch {}
+        try { ytdlp.kill('SIGKILL'); } catch {}
+        try { ffmpeg.kill('SIGKILL'); } catch {}
+        onDone(ok, errText);
+    };
+
+    ytdlp.on('close', code => {
+        const trimmedErr = ytdlpErr.trim();
+        if (code === 0) {
+            finish(true, trimmedErr);
+        } else {
+            if (trimmedErr) {
+                console.error(`[Music][yt-dlp exit ${code}]`, trimmedErr);
+            }
+            finish(false, trimmedErr);
+        }
+    });
 
     ytdlp.on('error', err => {
         console.error('[Music] Lỗi khởi chạy yt-dlp:', err.message || err);
-        try { ffmpeg.kill('SIGKILL'); } catch {}
+        finish(false, String(err.message || err));
     });
 
     ffmpeg.on('error', err => {
         console.error('[Music] Lỗi khởi chạy ffmpeg:', err.message || err);
+        finish(false, String(err.message || err));
+    });
+
+    return () => {
+        finished = true;
+        try { ffmpeg.stdout.unpipe(outStream); } catch {}
         try { ytdlp.kill('SIGKILL'); } catch {}
+        try { ffmpeg.kill('SIGKILL'); } catch {}
+        try { outStream.end(); } catch {}
+    };
+}
+
+async function listSoundCloudUrls(ytdlpBin, query, limit = 5) {
+    try {
+        const { stdout } = await execFileAsync(ytdlpBin, [
+            `scsearch${limit}:${query}`,
+            '--flat-playlist',
+            '--print', '%(webpage_url)s',
+            '--no-warnings'
+        ], { timeout: 20_000 });
+
+        return stdout
+            .split(/\r?\n/)
+            .map(s => s.trim())
+            .filter(s => /^https?:\/\//i.test(s));
+    } catch (err) {
+        console.error('[Music] Lỗi tìm kiếm SoundCloud:', err.message || err);
+        return [];
+    }
+}
+
+function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary()) {
+    const outStream = new PassThrough();
+    let cancelled = false;
+    let stopCurrentAttempt = null;
+
+    const cleanup = () => {
+        cancelled = true;
+        if (stopCurrentAttempt) {
+            try { stopCurrentAttempt(); } catch {}
+            stopCurrentAttempt = null;
+        }
+        try { outStream.destroy(); } catch {}
+    };
+
+    (async () => {
+        const isUrl = /^https?:\/\//i.test(queryOrUrl);
+        const isYouTubeUrl = isUrl && /(?:youtube\.com|youtu\.be)/i.test(queryOrUrl);
+
+        if (isYouTubeUrl) {
+            stopCurrentAttempt = runYtDlpToFfmpeg(
+                ytdlpBin,
+                queryOrUrl,
+                ['--extractor-args', 'youtube:player_client=tv_embedded,mweb,web'],
+                outStream,
+                () => {
+                    if (!outStream.destroyed) outStream.end();
+                }
+            );
+            return;
+        }
+
+        if (isUrl) {
+            stopCurrentAttempt = runYtDlpToFfmpeg(
+                ytdlpBin,
+                queryOrUrl,
+                [],
+                outStream,
+                () => {
+                    if (!outStream.destroyed) outStream.end();
+                }
+            );
+            return;
+        }
+
+        const cleanedQuery = queryOrUrl
+            .replace(/^(ytsearch\d*:|scsearch\d*:)/i, '')
+            .trim() || queryOrUrl;
+
+        const candidates = await listSoundCloudUrls(ytdlpBin, cleanedQuery, 5);
+        const targets = candidates.length > 0 ? candidates : [`scsearch1:${cleanedQuery}`];
+
+        for (const candidateUrl of targets) {
+            if (cancelled || outStream.destroyed) break;
+
+            const success = await new Promise(resolve => {
+                stopCurrentAttempt = runYtDlpToFfmpeg(
+                    ytdlpBin,
+                    candidateUrl,
+                    [],
+                    outStream,
+                    (ok, errText) => {
+                        if (!ok && /DRM protected/i.test(errText)) {
+                            console.warn(`[Music] Bỏ qua track DRM trên SoundCloud: ${candidateUrl}`);
+                        }
+                        resolve(ok);
+                    }
+                );
+            });
+
+            if (success) break;
+        }
+
+        if (!outStream.destroyed) {
+            outStream.end();
+        }
+    })().catch(err => {
+        console.error('[Music] Lỗi tạo stream:', err.message || err);
+        if (!outStream.destroyed) outStream.end();
     });
 
     return {
-        stream: ffmpeg.stdout,
-        cleanup: () => {
-            try { ytdlp.kill('SIGKILL'); } catch {}
-            try { ffmpeg.kill('SIGKILL'); } catch {}
-        }
+        stream: outStream,
+        cleanup
     };
 }
 
