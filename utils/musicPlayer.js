@@ -18,6 +18,7 @@ const execFileAsync = promisify(execFile);
 const VOTE_THRESHOLD = 2;
 const LINUX_YTDLP_PATH = '/tmp/yt-dlp';
 const LINUX_YTDLP_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux';
+const RUNTIME_COOKIES_PATH = '/tmp/yt_cookies.txt';
 
 const guildQueues = new Map();
 let downloadingYtDlpPromise = null;
@@ -40,6 +41,39 @@ function resolveYtDlpBinary() {
     }
 
     return 'yt-dlp';
+}
+
+function resolveCookiesFile() {
+    // 1. Ưu tiên biến môi trường Base64 hoặc plain text trên Render
+    if (process.env.YTDLP_COOKIES_B64 && process.env.YTDLP_COOKIES_B64.trim()) {
+        try {
+            const decoded = Buffer.from(process.env.YTDLP_COOKIES_B64.trim(), 'base64').toString('utf8');
+            if (decoded.trim()) {
+                fs.writeFileSync(RUNTIME_COOKIES_PATH, decoded, 'utf8');
+                return RUNTIME_COOKIES_PATH;
+            }
+        } catch (err) {
+            console.error('[Music] Lỗi giải mã YTDLP_COOKIES_B64:', err.message || err);
+        }
+    }
+
+    if (process.env.YTDLP_COOKIES && process.env.YTDLP_COOKIES.trim()) {
+        try {
+            const normalized = process.env.YTDLP_COOKIES.replace(/\\n/g, '\n');
+            fs.writeFileSync(RUNTIME_COOKIES_PATH, normalized, 'utf8');
+            return RUNTIME_COOKIES_PATH;
+        } catch (err) {
+            console.error('[Music] Lỗi ghi YTDLP_COOKIES:', err.message || err);
+        }
+    }
+
+    // 2. Kiểm tra file local nếu có
+    const localCookies = path.join(__dirname, '..', 'cookies.txt');
+    if (fs.existsSync(localCookies)) {
+        return localCookies;
+    }
+
+    return null;
 }
 
 async function ensureYtDlpReady() {
@@ -88,14 +122,22 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary()) {
         ? queryOrUrl
         : `ytsearch1:${queryOrUrl}`;
 
-    const ytdlp = spawn(ytdlpBin, [
-        '-f', 'bestaudio/best',
+    const args = [
+        '-f', 'bestaudio[ext=m4a]/bestaudio/best',
         '-o', '-',
         '--no-playlist',
         '--no-warnings',
-        '--extractor-args', 'youtube:player_client=android,web',
-        target
-    ]);
+        '--extractor-args', 'youtube:player_client=android,web_safari,web'
+    ];
+
+    const cookiesFile = resolveCookiesFile();
+    if (cookiesFile) {
+        args.push('--cookies', cookiesFile);
+    }
+
+    args.push(target);
+
+    const ytdlp = spawn(ytdlpBin, args);
 
     const ffmpeg = spawn(ffmpegPath || 'ffmpeg', [
         '-i', 'pipe:0',
