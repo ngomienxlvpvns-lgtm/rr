@@ -4,32 +4,37 @@ const { getGuildQueue, setLoopMode } = require('../utils/musicPlayer');
 module.exports = {
     data: new SlashCommandBuilder()
         .setName('loop')
-        .setDescription('Chế độ lặp nhạc: lặp 1 bài (single), lặp tất cả (all) hoặc tắt (off)')
-        .addStringOption(opt =>
-            opt.setName('mode')
-                .setDescription('Chọn chế độ lặp')
+        .setDescription('Chỉnh chế độ lặp lại cho hàng đợi nhạc')
+        .addStringOption(option =>
+            option
+                .setName('che_do')
+                .setDescription('Chọn kiểu lặp lại')
                 .setRequired(true)
                 .addChoices(
-                    { name: 'Single (lặp lại 1 bài hiện tại)', value: 'single' },
-                    { name: 'All (lặp lại toàn bộ danh sách)', value: 'all' },
-                    { name: 'Off (tắt lặp)', value: 'off' }
+                    { name: '🔁 Lặp toàn bộ danh sách (hết bài cuối quay lại bài đầu)', value: 'all' },
+                    { name: '🔂 Lặp 1 bài đang phát', value: 'single' },
+                    { name: '➡️ Tắt lặp lại', value: 'off' }
                 )
         ),
 
     async execute(interaction) {
-        const mode = interaction.options.getString('mode');
         const state = getGuildQueue(interaction.guildId);
         if (!state || (!state.current && state.queue.length === 0)) {
-            return interaction.reply({ content: '⚠️ Hiện không có hàng đợi nhạc nào đang hoạt động.', ephemeral: true });
+            return interaction.reply({
+                content: '⚠️ Hiện chưa có bài nào đang phát trong hàng đợi.',
+                ephemeral: true
+            });
         }
 
-        const updated = setLoopMode(interaction.guildId, mode);
-        const labels = {
-            single: '🔂 Đã bật **Loop Single** (lặp lại 1 bài hiện tại).',
-            all: '🔁 Đã bật **Loop All** (lặp lại toàn bộ hàng đợi).',
-            off: '⏹️ Đã tắt chế độ lặp nhạc (**Off**).'
-        };
+        const mode = interaction.options.getString('che_do', true);
+        const applied = setLoopMode(interaction.guildId, mode);
 
-        return interaction.reply(labels[updated] || '✅ Đã cập nhật chế độ lặp.');
+        if (applied === 'all') {
+            return interaction.reply('🔁 Đã bật **Lặp toàn bộ hàng đợi**: phát hết các bài phía sau sẽ tự quay lại từ đầu.');
+        }
+        if (applied === 'single') {
+            return interaction.reply('🔂 Đã bật **Lặp 1 bài**: sẽ phát lặp lại bài hiện tại.');
+        }
+        return interaction.reply('➡️ Đã **tắt chế độ lặp lại**.');
     }
 };
