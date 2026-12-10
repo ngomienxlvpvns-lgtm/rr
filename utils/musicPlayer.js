@@ -17,7 +17,9 @@ const execFileAsync = promisify(execFile);
 
 const VOTE_THRESHOLD = 2;
 const LINUX_YTDLP_PATH = '/tmp/yt-dlp';
-const LINUX_YTDLP_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux';
+// Dùng nightly build để có bản vá YouTube extractor sớm nhất khi YouTube đổi ytcfg
+const LINUX_YTDLP_URL =
+    'https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp_linux';
 
 const guildQueues = new Map();
 let downloadingYtDlpPromise = null;
@@ -61,7 +63,7 @@ async function ensureYtDlpReady() {
 
     if (!downloadingYtDlpPromise) {
         downloadingYtDlpPromise = (async () => {
-            console.log('[Music] Đang tải yt-dlp cho Linux về /tmp/yt-dlp...');
+            console.log('[Music] Đang tải yt-dlp (nightly) cho Linux về /tmp/yt-dlp...');
             const res = await fetch(LINUX_YTDLP_URL, {
                 headers: { 'User-Agent': 'Mozilla/5.0' }
             });
@@ -93,7 +95,7 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary()) {
         '-o', '-',
         '--no-playlist',
         '--no-warnings',
-        '--extractor-args', 'youtube:player_client=tv_embedded,web,android',
+        '--extractor-args', 'youtube:player_client=android_vr,android,tv_embedded',
         target
     ]);
 
@@ -119,7 +121,11 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary()) {
 
     ytdlp.on('close', code => {
         if (code !== 0 && code !== null) {
-            console.error(`[Music][yt-dlp exit ${code}]`, ytdlpErr.trim());
+            const trimmedErr = ytdlpErr.trim();
+            if (trimmedErr.includes('new_player_ytcfg')) {
+                console.error('[Music][yt-dlp] Lỗi extractor YouTube (new_player_ytcfg) — cần bản yt-dlp mới hơn hoặc đổi player_client.');
+            }
+            console.error(`[Music][yt-dlp exit ${code}]`, trimmedErr);
         }
     });
 
