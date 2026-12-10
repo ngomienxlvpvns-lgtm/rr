@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { EmbedBuilder } = require('discord.js');
-
+const { getVnDateKey, getVnNowParts } = require('./vnTime');
 const OSU_DATA_FILE = path.join(__dirname, '..', 'osu_daily.json');
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 const BATCH_SIZE = 5; // Mỗi lần daily gửi 5 bài
@@ -123,6 +123,74 @@ function formatReleaseInfo(item) {
     });
     const rel = formatRelativeAge(chosenIso);
     return rel ? `${labelPrefix}: **${dateStr}** (${rel})` : `${labelPrefix}: **${dateStr}**`;
+}
+
+async function searchBeatmapsetsCustom({ title = '', artist = '', creator = '', stars = null } = {}) {
+    const token = await getOsuAccessToken();
+
+    const queryParts = [];
+    if (title && title.trim()) {
+        queryParts.push(`"${title.trim().replace(/"/g, '')}"`);
+    }
+    if (artist && artist.trim()) {
+        queryParts.push(`artist="${artist.trim().replace(/"/g, '')}"`);
+    }
+    if (creator && creator.trim()) {
+        queryParts.push(`creator="${creator.trim().replace(/"/g, '')}"`);
+    }
+    if (typeof stars === 'number' && !Number.isNaN(stars) && stars > 0) {
+        const minS = Math.max(0, Number((stars - 0.49).toFixed(2)));
+        const maxS = Number((stars + 0.49).toFixed(2));
+        queryParts.push(`stars>=${minS}`);
+        queryParts.push(`stars<=${maxS}`);
+    }
+
+    const params = new URLSearchParams({
+        m: '0',
+        s: 'any',
+        sort: 'relevance_desc'
+    });
+    if (queryParts.length > 0) {
+        params.set('q', queryParts.join(' '));
+    }
+
+    const res = await fetch(`https://osu.ppy.sh/api/v2/beatmapsets/search?${params.toString()}`, {
+        headers: {
+            'Authorization': `Bearer ${token}`,
+            'Accept': 'application/json'
+        }
+    });
+
+    if (!res.ok) {
+        throw new Error(`OSU_SEARCH_HTTP_${res.status}`);
+    }
+
+    const json = await res.json();
+    const sets = Array.isArray(json?.beatmapsets) ? json.beatmapsets : [];
+
+    return sets.map(bms => {
+        const beatmaps = Array.isArray(bms.beatmaps) ? bms.beatmaps : [];
+        const sortedDiffs = [...beatmaps].sort(
+            (a, b) => Number(a.difficulty_rating || 0) - Number(b.difficulty_rating || 0)
+        );
+        const minDiff = sortedDiffs[0];
+        const maxDiff = sortedDiffs[sortedDiffs.length - 1];
+
+        return {
+            id: Number(bms.id),
+            title: bms.title,
+            artist: bms.artist,
+            creator: bms.creator || 'Unknown',
+            status: bms.status || 'graveyard',
+            bpm: bms.bpm || '?',
+            minStar: minDiff ? Number(minDiff.difficulty_rating || 0) : 0,
+            maxStar: maxDiff ? Number(maxDiff.difficulty_rating || 0) : 0,
+            diffCount: sortedDiffs.length,
+            coverUrl: bms.covers?.['card@2x'] || bms.covers?.card || null,
+            previewUrl: `https://b.ppy.sh/preview/${bms.id}.mp3`,
+            url: `https://osu.ppy.sh/beatmapsets/${bms.id}`
+        };
+    });
 }
 
 async function getOsuAccessToken() {
@@ -350,11 +418,37 @@ async function setupGuildOsuDailyNow(client, guildId, channelId) {
     saveOsuStore(store);
 }
 
+async function runVnMidnightOsuDailyCheck(client) {
+    const todayVn = getVnDateKey();
+    const vnNow = getVnNowParts();
+
+    // Chỉ chạy từ 00:00 giờ VN trở đi trong ngày hôm nay
+    const guilds = loadOsuDailyGuilds(); // hàm đọc cấu hình các server đã bật osu daily
+    for (const [guildId, cfg] of Object.entries(guilds)) {
+        if (!cfg || !cfg.enabled || !cfg.channelId) continue;
+
+        // Nếu chưa từng gửi ngày hôm nay theo giờ VN thì chạy osu! Daily trước
+        if (cfg.lastSentVnDate !== todayVn) {
+            try {
+                await sendOsuDailyToGuild(client, guildId, cfg);
+                cfg.lastSentVnDate = todayVn;
+                cfg.lastSentVnTime = vnNow.timeString;
+                saveOsuDailyGuilds(guilds);
+            } catch (err) {
+                console.error(`[osu! Daily][${guildId}] Lỗi gửi ngày ${todayVn}:`, err.message || err);
+            }
+        }
+    }
+}
+
 function startOsuDailyScheduler(client) {
-    if (loopTimer) clearInterval(loopTimer);
-    setTimeout(() => runOsuDailyTick(client), 8000);
-    loopTimer = setInterval(() => runOsuDailyTick(client), 30 * 60 * 1000);
-    console.log('Đã bật lịch osu! Daily (tự động tìm beatmap > 5★, mỗi 24h gửi 5 bài)!');
+    // Kiểm tra ngay khi khởi động (nếu qua 00:00 VN mà chưa gửi thì gửi luôn)
+    runVnMidnightOsuDailyCheck(client).catch(() => {});
+
+    // Kiểm tra mỗi 30 giây để bắt chuẩn mốc qua 00:00 giờ VN
+    setInterval(() => {
+        runVnMidnightOsuDailyCheck(client).catch(() => {});
+    }, 30 * 1000);
 }
 
 module.exports = {
@@ -362,5 +456,6 @@ module.exports = {
     getOsuDailyChannel,
     setupGuildOsuDailyNow,
     runOsuDailyTick,
-    startOsuDailyScheduler
+    startOsuDailyScheduler,
+    searchBeatmapsetsCustom
 };
