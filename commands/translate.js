@@ -19,11 +19,46 @@ const {
     translateText
 } = require('../utils/translator');
 
+function normalizeLangCode(input) {
+    if (!input) return null;
+    const raw = String(input).trim();
+    const lower = raw.toLowerCase();
+
+    const aliasMap = {
+        vi: 'vi',
+        viet: 'vi',
+        vietnamese: 'vi',
+        en: 'en',
+        eng: 'en',
+        english: 'en',
+        ja: 'ja',
+        jp: 'ja',
+        nhat: 'ja',
+        japanese: 'ja',
+        ko: 'ko',
+        kr: 'ko',
+        han: 'ko',
+        korean: 'ko',
+        'zh-cn': 'zh-CN',
+        zh: 'zh-CN',
+        cn: 'zh-CN',
+        trung: 'zh-CN',
+        chinese: 'zh-CN',
+        th: 'th',
+        thai: 'th'
+    };
+
+    return aliasMap[lower] || raw;
+}
+
 function syncTargetLang(guildId, textChannelId, langCode) {
-    setChannelTargetLang(textChannelId, langCode);
+    const normalized = normalizeLangCode(langCode);
+    if (!normalized) return;
+
+    setChannelTargetLang(textChannelId, normalized);
     const conn = getVoiceConnection(guildId);
     if (conn?.joinConfig?.channelId) {
-        setChannelTargetLang(conn.joinConfig.channelId, langCode);
+        setChannelTargetLang(conn.joinConfig.channelId, normalized);
     }
 }
 
@@ -83,8 +118,16 @@ module.exports = {
         )
         .addStringOption(opt =>
             opt.setName('ngon_ngu')
-                .setDescription('Mã ngôn ngữ đích (vd: vi, en, ja, ko, zh-CN)')
+                .setDescription('Chọn ngôn ngữ đích')
                 .setRequired(false)
+                .addChoices(
+                    { name: '🇻🇳 Tiếng Việt (vi)', value: 'vi' },
+                    { name: '🇺🇸 English (en)', value: 'en' },
+                    { name: '🇯🇵 日本語 - Nhật (ja)', value: 'ja' },
+                    { name: '🇰🇷 한국어 - Hàn (ko)', value: 'ko' },
+                    { name: '🇨🇳 中文 - Trung (zh-CN)', value: 'zh-CN' },
+                    { name: '🇹🇭 ภาษาไทย - Thái (th)', value: 'th' }
+                )
         ),
 
     async execute(interaction) {
@@ -92,7 +135,7 @@ module.exports = {
         const langOpt = interaction.options.getString('ngon_ngu');
 
         if (langOpt) {
-            syncTargetLang(interaction.guildId, interaction.channelId, langOpt.trim());
+            syncTargetLang(interaction.guildId, interaction.channelId, langOpt);
         }
 
         const targetLang = getChannelTargetLang(interaction.channelId);
