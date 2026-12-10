@@ -165,6 +165,20 @@ function runYtDlpToFfmpeg(ytdlpBin, target, extraArgs, outStream, onDone) {
     };
 }
 
+async function resolveYouTubeTitleForFallback(ytUrl) {
+    try {
+        const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(ytUrl)}&format=json`;
+        const res = await fetch(oembedUrl, {
+            headers: { 'User-Agent': 'Mozilla/5.0' }
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        return data?.title ? String(data.title).trim() : null;
+    } catch {
+        return null;
+    }
+}
+
 async function listSoundCloudUrls(ytdlpBin, query, limit = 5) {
     try {
         const { stdout } = await execFileAsync(ytdlpBin, [
@@ -184,7 +198,7 @@ async function listSoundCloudUrls(ytdlpBin, query, limit = 5) {
     }
 }
 
-function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary()) {
+function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trackMeta = null) {
     const outStream = new PassThrough();
     let cancelled = false;
     let stopCurrentAttempt = null;
@@ -202,20 +216,16 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary()) {
         const isUrl = /^https?:\/\//i.test(queryOrUrl);
         const isYouTubeUrl = isUrl && /(?:youtube\.com|youtu\.be)/i.test(queryOrUrl);
 
-        if (isYouTubeUrl) {
-            stopCurrentAttempt = runYtDlpToFfmpeg(
-                ytdlpBin,
-                queryOrUrl,
-                ['--extractor-args', 'youtube:player_client=tv_embedded,mweb,web'],
-                outStream,
-                () => {
-                    if (!outStream.destroyed) outStream.end();
-                }
-            );
-            return;
-        }
+        let searchQuery = null;
 
-        if (isUrl) {
+        if (isYouTubeUrl) {
+            const titleFromMeta = trackMeta?.title && !/^https?:\/\//i.test(trackMeta.title)
+                ? trackMeta.title
+                : null;
+            const titleFromOembed = titleFromMeta || await resolveYouTubeTitleForFallback(queryOrUrl);
+            searchQuery = titleFromOembed || queryOrUrl;
+            console.log(`[Music] Chuyển link YouTube sang tìm trên SoundCloud: "${searchQuery}"`);
+        } else if (isUrl) {
             stopCurrentAttempt = runYtDlpToFfmpeg(
                 ytdlpBin,
                 queryOrUrl,
@@ -226,14 +236,14 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary()) {
                 }
             );
             return;
+        } else {
+            searchQuery = queryOrUrl
+                .replace(/^(ytsearch\d*:|scsearch\d*:)/i, '')
+                .trim() || queryOrUrl;
         }
 
-        const cleanedQuery = queryOrUrl
-            .replace(/^(ytsearch\d*:|scsearch\d*:)/i, '')
-            .trim() || queryOrUrl;
-
-        const candidates = await listSoundCloudUrls(ytdlpBin, cleanedQuery, 5);
-        const targets = candidates.length > 0 ? candidates : [`scsearch1:${cleanedQuery}`];
+        const candidates = await listSoundCloudUrls(ytdlpBin, searchQuery, 5);
+        const targets = candidates.length > 0 ? candidates : [`scsearch1:${searchQuery}`];
 
         for (const candidateUrl of targets) {
             if (cancelled || outStream.destroyed) break;
@@ -327,7 +337,11 @@ async function playNext(guildId, { forceAdvance = false } = {}) {
         await entersState(state.connection, VoiceConnectionStatus.Ready, 15_000);
 
         const ytdlpBin = await ensureYtDlpReady();
-        const { stream, cleanup } = createStreamFromQuery(nextTrack.streamSource, ytdlpBin);
+        const { stream, cleanup } = createStreamFromQuery(
+            nextTrack.streamSource,
+            ytdlpBin,
+            nextTrack
+        );
         state._cleanup = cleanup;
 
         const resource = createAudioResource(stream, {
