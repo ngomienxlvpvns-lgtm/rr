@@ -20,11 +20,20 @@ function getGuildQueue(guildId) {
 }
 
 function resolveYtDlpBinary() {
-    const localExe = path.join(__dirname, '..', 'yt-dlp.exe');
-    if (fs.existsSync(localExe)) {
-        return localExe;
+    if (process.platform === 'win32') {
+        const localExe = path.join(__dirname, '..', 'yt-dlp.exe');
+        if (fs.existsSync(localExe)) {
+            return localExe;
+        }
+        return 'yt-dlp.exe';
     }
-    return process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
+
+    // Trên Linux (Render)
+    const tmpBin = '/tmp/yt-dlp';
+    if (fs.existsSync(tmpBin)) {
+        return tmpBin;
+    }
+    return 'yt-dlp';
 }
 
 function createStreamFromQuery(queryOrUrl) {
