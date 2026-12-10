@@ -7,6 +7,11 @@ const express = require('express');
 const { startOsuDailyScheduler } = require('./utils/osuDaily');
 require('dotenv').config();
 
+const {
+    initClearSnipeStore,
+    attachDeletedMessageSnipeListener
+} = require('./utils/clearSnipeStore');
+
 const { loadData } = require('./utils/storage');
 const { getChannelTargetLang, getLangLabel, translateText, speakInVoice } = require('./utils/translator');
 // --- 1. WEB SERVER GIỮ BOT CHẠY 24/7 ---
@@ -54,6 +59,8 @@ client.once('clientReady', async () => {
         console.log(`Đã đăng nhập ${client.user.tag} và cập nhật ${commandsData.length} lệnh Slash thành công!`);
         startRobloxNews(client);
         startOsuDailyScheduler(client);
+        initClearSnipeStore().catch(() => {});
+        attachDeletedMessageSnipeListener(client);
     } catch (err) {
         console.error('Lỗi đăng ký lệnh:', err);
     }
