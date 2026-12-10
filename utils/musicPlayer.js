@@ -1,0 +1,341 @@
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+const {
+    joinVoiceChannel,
+    createAudioPlayer,
+    createAudioResource,
+    AudioPlayerStatus,
+    VoiceConnectionStatus,
+    StreamType,
+    entersState
+} = require('@discordjs/voice');
+const ffmpegPath = require('ffmpeg-static');
+
+const VOTE_THRESHOLD = 2;
+const guildQueues = new Map();
+
+function getGuildQueue(guildId) {
+    return guildQueues.get(guildId) || null;
+}
+
+function resolveYtDlpBinary() {
+    const localExe = path.join(__dirname, '..', 'yt-dlp.exe');
+    if (fs.existsSync(localExe)) {
+        return localExe;
+    }
+    return process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
+}
+
+function createStreamFromQuery(queryOrUrl) {
+    const target = /^https?:\/\//i.test(queryOrUrl)
+        ? queryOrUrl
+        : `ytsearch1:${queryOrUrl}`;
+
+    const ytdlpBin = resolveYtDlpBinary();
+
+    const ytdlp = spawn(ytdlpBin, [
+        '-f', 'bestaudio/best',
+        '-o', '-',
+        '--no-playlist',
+        '--no-warnings',
+        '--extractor-args', 'youtube:player_client=android,web',
+        target
+    ]);
+
+    const ffmpeg = spawn(ffmpegPath || 'ffmpeg', [
+        '-i', 'pipe:0',
+        '-analyzeduration', '0',
+        '-loglevel', 'error',
+        '-f', 's16le',
+        '-ar', '48000',
+        '-ac', '2',
+        'pipe:1'
+    ]);
+
+    let ytdlpErr = '';
+    ytdlp.stderr.on('data', chunk => {
+        ytdlpErr += chunk.toString();
+    });
+
+    ffmpeg.stderr.on('data', chunk => {
+        const msg = chunk.toString().trim();
+        if (msg) console.error('[Music][ffmpeg]', msg);
+    });
+
+    ytdlp.on('close', code => {
+        if (code !== 0 && code !== null) {
+            console.error(`[Music][yt-dlp exit ${code}]`, ytdlpErr.trim());
+        }
+    });
+
+    ytdlp.stdout.on('error', () => {});
+    ffmpeg.stdin.on('error', () => {});
+    ffmpeg.stdout.on('error', () => {});
+
+    ytdlp.stdout.pipe(ffmpeg.stdin);
+
+    ytdlp.on('error', err => {
+        console.error('[Music] Lỗi khởi chạy yt-dlp:', err.message || err);
+        try { ffmpeg.kill('SIGKILL'); } catch {}
+    });
+
+    ffmpeg.on('error', err => {
+        console.error('[Music] Lỗi khởi chạy ffmpeg:', err.message || err);
+        try { ytdlp.kill('SIGKILL'); } catch {}
+    });
+
+    return {
+        stream: ffmpeg.stdout,
+        cleanup: () => {
+            try { ytdlp.kill('SIGKILL'); } catch {}
+            try { ffmpeg.kill('SIGKILL'); } catch {}
+        }
+    };
+}
+
+function setLoopMode(guildId, mode) {
+    const state = guildQueues.get(guildId);
+    if (!state) return null;
+    if (!['off', 'single', 'all'].includes(mode)) return null;
+    state.loopMode = mode;
+    return state.loopMode;
+}
+
+function getLoopMode(guildId) {
+    const state = guildQueues.get(guildId);
+    return state ? state.loopMode : 'off';
+}
+
+function removeQueueItemAt(guildId, index) {
+    const state = guildQueues.get(guildId);
+    if (!state || !Array.isArray(state.queue)) return null;
+    if (index < 0 || index >= state.queue.length) return null;
+    const [removed] = state.queue.splice(index, 1);
+    return removed || null;
+}
+
+async function playNext(guildId, { forceAdvance = false } = {}) {
+    const state = guildQueues.get(guildId);
+    if (!state) return;
+
+    if (state._cleanup) {
+        state._cleanup();
+        state._cleanup = null;
+    }
+
+    state.skipVotes.clear();
+
+    let nextTrack = null;
+
+    if (!forceAdvance && state.loopMode === 'single' && state.current) {
+        nextTrack = state.current;
+    } else {
+        if (state.loopMode === 'all' && state.current) {
+            state.queue.push(state.current);
+        }
+        nextTrack = state.queue.shift() || null;
+    }
+
+    if (!nextTrack) {
+        state.current = null;
+        if (state.textChannel && state.textChannel.isTextBased()) {
+            state.textChannel.send('✅ Đã phát hết danh sách nhạc trong hàng đợi.').catch(() => {});
+        }
+        return;
+    }
+
+    state.current = nextTrack;
+
+    try {
+        await entersState(state.connection, VoiceConnectionStatus.Ready, 15_000);
+
+        const { stream, cleanup } = createStreamFromQuery(nextTrack.streamSource);
+        state._cleanup = cleanup;
+
+        const resource = createAudioResource(stream, {
+            inputType: StreamType.Raw
+        });
+
+        state.player.play(resource);
+
+        if (state.textChannel && state.textChannel.isTextBased()) {
+            const loopBadge =
+                state.loopMode === 'single'
+                    ? ' • 🔂 Loop Single'
+                    : state.loopMode === 'all'
+                        ? ' • 🔁 Loop All'
+                        : '';
+
+            state.textChannel.send(
+                `🎶 Đang phát: **${nextTrack.title}** (${nextTrack.sourceLabel || 'Audio'}${loopBadge})`
+            ).catch(() => {});
+        }
+    } catch (err) {
+        console.error('[Music] Lỗi phát bài:', err.message || err);
+        if (state._cleanup) {
+            state._cleanup();
+            state._cleanup = null;
+        }
+        await playNext(guildId, { forceAdvance: true });
+    }
+}
+
+async function enqueueAndPlay(interaction, track) {
+    const voiceChannel = interaction.member?.voice?.channel;
+    if (!voiceChannel) {
+        return '⚠️ Bạn cần vào một **Voice Channel** trước khi dùng lệnh phát nhạc!';
+    }
+
+    let state = guildQueues.get(interaction.guildId);
+
+    if (!state) {
+        const connection = joinVoiceChannel({
+            channelId: voiceChannel.id,
+            guildId: interaction.guildId,
+            adapterCreator: interaction.guild.voiceAdapterCreator,
+            selfDeaf: true
+        });
+
+        const player = createAudioPlayer();
+        connection.subscribe(player);
+
+        state = {
+            guildId: interaction.guildId,
+            connection,
+            player,
+            queue: [],
+            current: null,
+            loopMode: 'off',
+            skipVotes: new Set(),
+            stopVotes: new Set(),
+            textChannel: interaction.channel,
+            _cleanup: null
+        };
+
+        player.on(AudioPlayerStatus.Idle, () => {
+            playNext(interaction.guildId, { forceAdvance: false }).catch(() => {});
+        });
+
+        player.on('error', err => {
+            console.error('[Music] AudioPlayer error:', err.message || err);
+            playNext(interaction.guildId, { forceAdvance: true }).catch(() => {});
+        });
+
+        connection.on(VoiceConnectionStatus.Disconnected, async () => {
+            try {
+                await Promise.race([
+                    entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
+                    entersState(connection, VoiceConnectionStatus.Connecting, 5_000)
+                ]);
+            } catch {
+                stopAndLeave(interaction.guildId);
+            }
+        });
+
+        guildQueues.set(interaction.guildId, state);
+    } else if (state.connection.joinConfig.channelId !== voiceChannel.id) {
+        state.connection = joinVoiceChannel({
+            channelId: voiceChannel.id,
+            guildId: interaction.guildId,
+            adapterCreator: interaction.guild.voiceAdapterCreator,
+            selfDeaf: true
+        });
+        state.connection.subscribe(state.player);
+    }
+
+    state.textChannel = interaction.channel;
+
+    const enrichedTrack = {
+        ...track,
+        requesterId: interaction.user.id,
+        requesterTag: interaction.user.username
+    };
+
+    const wasIdle = !state.current && state.queue.length === 0;
+    state.queue.push(enrichedTrack);
+
+    if (wasIdle) {
+        await playNext(interaction.guildId, { forceAdvance: true });
+        return `▶️ Đã thêm và đang phát: **${enrichedTrack.title}** (bởi <@${interaction.user.id}>)`;
+    }
+
+    return `➕ Đã thêm vào hàng đợi (#${state.queue.length}): **${enrichedTrack.title}** (bởi <@${interaction.user.id}>)`;
+}
+
+function handleSkipCommand(guildId, userId) {
+    const state = guildQueues.get(guildId);
+    if (!state || !state.current) {
+        return { status: 'no_playing' };
+    }
+
+    const isRequester = state.current.requesterId === userId;
+    state.skipVotes.add(userId);
+
+    if (isRequester || state.skipVotes.size >= VOTE_THRESHOLD) {
+        state.skipVotes.clear();
+        playNext(guildId, { forceAdvance: true }).catch(() => {});
+        return {
+            status: 'skipped',
+            byRequester: isRequester
+        };
+    }
+
+    return {
+        status: 'voted',
+        votes: state.skipVotes.size,
+        needed: VOTE_THRESHOLD
+    };
+}
+
+function handleStopCommand(guildId, userId) {
+    const state = guildQueues.get(guildId);
+    if (!state) {
+        return { status: 'no_playing' };
+    }
+
+    const isRequester = state.current && state.current.requesterId === userId;
+    state.stopVotes.add(userId);
+
+    if (isRequester || state.stopVotes.size >= VOTE_THRESHOLD) {
+        stopAndLeave(guildId);
+        return {
+            status: 'stopped',
+            byRequester: isRequester
+        };
+    }
+
+    return {
+        status: 'voted',
+        votes: state.stopVotes.size,
+        needed: VOTE_THRESHOLD
+    };
+}
+
+function stopAndLeave(guildId) {
+    const state = guildQueues.get(guildId);
+    if (!state) return false;
+    state.queue = [];
+    state.current = null;
+    state.skipVotes.clear();
+    state.stopVotes.clear();
+    if (state._cleanup) {
+        state._cleanup();
+        state._cleanup = null;
+    }
+    try { state.player.stop(true); } catch {}
+    try { state.connection.destroy(); } catch {}
+    guildQueues.delete(guildId);
+    return true;
+}
+
+module.exports = {
+    getGuildQueue,
+    setLoopMode,
+    getLoopMode,
+    removeQueueItemAt,
+    enqueueAndPlay,
+    handleSkipCommand,
+    handleStopCommand,
+    stopAndLeave
+};
