@@ -3,6 +3,7 @@ const path = require('path');
 const { spawn, execFile } = require('child_process');
 const { promisify } = require('util');
 const { PassThrough } = require('stream');
+const { PermissionsBitField } = require('discord.js');
 const {
     joinVoiceChannel,
     createAudioPlayer,
@@ -23,6 +24,7 @@ const LINUX_YTDLP_URL =
 
 const guildQueues = new Map();
 let downloadingYtDlpPromise = null;
+let voiceGuardAttached = false;
 
 function getGuildQueue(guildId) {
     return guildQueues.get(guildId) || null;
@@ -85,16 +87,12 @@ async function ensureYtDlpReady() {
     return downloadingYtDlpPromise;
 }
 
-/**
- * Làm sạch chuỗi query/tiêu đề để tìm kiếm trên SoundCloud / Audius / Archive
- */
 function sanitizeMusicQuery(raw, { simplifyTitle = false } = {}) {
     if (!raw) return '';
     let text = String(raw).trim();
 
-    // Bỏ tiền tố lệnh / option nếu lỡ truyền vào
-    text = text.replace(/^\/play\b/i, '').trim();
-    text = text.replace(/^\bquery\s*:\s*/i, '').trim();
+    text = text.replace(/^\/(play|playlist)\b/i, '').trim();
+    text = text.replace(/^\b(query|url|link)\s*:\s*/i, '').trim();
     text = text.replace(/^(ytsearch\d*:|scsearch\d*:)/i, '').trim();
 
     if (simplifyTitle) {
@@ -389,7 +387,6 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trac
             return;
         }
 
-        // BƯỚC 1: Thử SoundCloud (tối đa 5 kết quả, tự bỏ qua track DRM)
         const scCandidates = await listSoundCloudUrls(ytdlpBin, searchQuery, 5);
         for (const scUrl of scCandidates) {
             if (cancelled || outStream.destroyed) return;
@@ -415,7 +412,6 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trac
             }
         }
 
-        // BƯỚC 2: Fallback sang Audius
         if (!cancelled && !outStream.destroyed) {
             console.log(`[Music] SoundCloud không khả dụng/DRM, chuyển sang Audius: "${searchQuery}"`);
             const audiusUrls = await searchAudiusStreamUrls(searchQuery, 3);
@@ -437,7 +433,6 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trac
             }
         }
 
-        // BƯỚC 3: Fallback sang Internet Archive (archive.org)
         if (!cancelled && !outStream.destroyed) {
             console.log(`[Music] Audius không có kết quả, chuyển sang Archive.org: "${searchQuery}"`);
             const archiveUrls = await searchArchiveOrgUrls(searchQuery, 3);
@@ -461,7 +456,6 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trac
             }
         }
 
-        // BƯỚC 4: Chốt chặn cuối cùng qua YouTube (chỉ chạy khi không phải link bị lỗi format)
         if (!cancelled && !outStream.destroyed && !isYouTubeUrl) {
             console.log(`[Music] Thử nguồn dự phòng cuối (YouTube): "${searchQuery}"`);
             await new Promise(resolve => {
@@ -489,6 +483,243 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trac
     };
 }
 
+/**
+ * Ping người khởi tạo/điều khiển khi không tìm thấy voice channel hoặc thiếu role/quyền vào voice
+ */
+async function notifyControllerMissingVoiceOrRole(state, reasonText) {
+    if (!state || state._notifiedMissingVoice) return;
+    state._notifiedMissingVoice = true;
+
+    const pingUser = state.controllerUserId ? `<@${state.controllerUserId}>` : 'người điều khiển';
+    if (state.textChannel && state.textChannel.isTextBased()) {
+        await state.textChannel
+            .send(`🚨 ${pingUser} **Không thể duy trì/vào voice channel!** ${reasonText}`)
+            .catch(() => {});
+    }
+}
+
+function resetMissingVoiceAlert(state) {
+    if (state) {
+        state._notifiedMissingVoice = false;
+    }
+}
+
+async function connectToVoiceChannelSafe(guild, channelId, state) {
+    const channel = guild.channels.cache.get(channelId) || (await guild.channels.fetch(channelId).catch(() => null));
+    if (!channel || !channel.isVoiceBased()) {
+        await notifyControllerMissingVoiceOrRole(
+            state,
+            'Không tìm thấy voice channel gốc (có thể kênh đã bị xóa).'
+        );
+        return { error: '❌ Không tìm thấy voice channel (kênh có thể đã bị xóa)!' };
+    }
+
+    const me = guild.members.me || (await guild.members.fetchMe().catch(() => null));
+    if (!me) {
+        await notifyControllerMissingVoiceOrRole(
+            state,
+            'Không thể kiểm tra trạng thái/role của bot trong server.'
+        );
+        return { error: '❌ Không thể kiểm tra thông tin bot trong server!' };
+    }
+
+    const perms = channel.permissionsFor(me);
+    if (!perms || !perms.has(PermissionsBitField.Flags.Connect) || !perms.has(PermissionsBitField.Flags.Speak)) {
+        await notifyControllerMissingVoiceOrRole(
+            state,
+            `Bot thiếu quyền/role để kết nối hoặc phát nhạc trong <#${channel.id}> (có thể role của bot đã bị xóa hoặc thu hồi quyền).`
+        );
+        return { error: `❌ Bot không có quyền/role vào hoặc phát nhạc trong <#${channel.id}>!` };
+    }
+
+    resetMissingVoiceAlert(state);
+
+    const connection = joinVoiceChannel({
+        channelId: channel.id,
+        guildId: guild.id,
+        adapterCreator: guild.voiceAdapterCreator,
+        selfDeaf: true
+    });
+
+    connection.subscribe(state.player);
+
+    connection.on(VoiceConnectionStatus.Disconnected, async () => {
+        const currentState = guildQueues.get(guild.id);
+        if (!currentState || currentState._manualStopping) return;
+
+        try {
+            await Promise.race([
+                entersState(connection, VoiceConnectionStatus.Signalling, 4_000),
+                entersState(connection, VoiceConnectionStatus.Connecting, 4_000)
+            ]);
+        } catch {
+            if (currentState.stay247 && currentState.homeChannelId) {
+                await restoreHomeVoiceChannel(guild, currentState).catch(() => {});
+            } else if (!currentState.stay247) {
+                stopAndLeave(guild.id, { force: true });
+            }
+        }
+    });
+
+    return { connection, channel };
+}
+
+async function restoreHomeVoiceChannel(guild, state) {
+    if (!state || !state.homeChannelId || state._manualStopping) return;
+
+    const channel =
+        guild.channels.cache.get(state.homeChannelId) ||
+        (await guild.channels.fetch(state.homeChannelId).catch(() => null));
+
+    if (!channel || !channel.isVoiceBased()) {
+        await notifyControllerMissingVoiceOrRole(
+            state,
+            `Không tìm thấy voice channel gốc (<#${state.homeChannelId}> có thể đã bị xóa).`
+        );
+        return;
+    }
+
+    const me = guild.members.me || (await guild.members.fetchMe().catch(() => null));
+    const perms = me ? channel.permissionsFor(me) : null;
+
+    if (!perms || !perms.has(PermissionsBitField.Flags.Connect)) {
+        await notifyControllerMissingVoiceOrRole(
+            state,
+            `Bot bị mất quyền/role vào lại voice channel gốc <#${channel.id}>.`
+        );
+        return;
+    }
+
+    resetMissingVoiceAlert(state);
+
+    const res = await connectToVoiceChannelSafe(guild, channel.id, state);
+    if (!res.error && res.connection) {
+        state.connection = res.connection;
+    }
+}
+
+/**
+ * Gắn listener theo dõi nếu bot bị move sang voice khác hoặc bị kéo khỏi voice gốc
+ */
+function attachVoiceMoveGuard(client) {
+    if (voiceGuardAttached || !client) return;
+    voiceGuardAttached = true;
+
+    client.on('voiceStateUpdate', async (oldState, newState) => {
+        const guild = newState.guild || oldState.guild;
+        if (!guild) return;
+
+        const botId = client.user?.id;
+        if (!botId || newState.id !== botId) return;
+
+        const state = guildQueues.get(guild.id);
+        if (!state || state._manualStopping) return;
+
+        const targetChannelId = state.stay247 && state.homeChannelId
+            ? state.homeChannelId
+            : state.connection?.joinConfig?.channelId;
+
+        if (!targetChannelId) return;
+
+        // Bot bị move sang voice channel khác
+        if (newState.channelId && newState.channelId !== targetChannelId) {
+            await restoreHomeVoiceChannel(guild, state).catch(() => {});
+            return;
+        }
+
+        // Bot bị đá/rời voice khi đang bật chế độ 24/24
+        if (!newState.channelId && state.stay247) {
+            await restoreHomeVoiceChannel(guild, state).catch(() => {});
+        }
+    });
+}
+
+/**
+ * Bật/tắt chế độ treo voice 24/24 tại voice hiện tại hoặc voice chỉ định
+ */
+async function setStay247(interaction, enabled, targetChannel = null) {
+    const guild = interaction.guild;
+    if (!guild) {
+        return '⚠️ Lệnh này chỉ dùng được bên trong server.';
+    }
+
+    if (interaction.client) {
+        attachVoiceMoveGuard(interaction.client);
+    }
+
+    let state = guildQueues.get(guild.id);
+
+    if (!enabled) {
+        if (!state) {
+            return 'ℹ️ Bot hiện không ở trong voice channel nào.';
+        }
+        state.stay247 = false;
+        state.homeChannelId = null;
+        return '⏹️ Đã **tắt** chế độ treo voice 24/24. Bạn có thể dùng `/stop` để bot rời voice.';
+    }
+
+    const voiceChannel =
+        targetChannel ||
+        interaction.member?.voice?.channel ||
+        (state?.homeChannelId ? guild.channels.cache.get(state.homeChannelId) : null);
+
+    if (!voiceChannel || !voiceChannel.isVoiceBased()) {
+        await notifyControllerMissingVoiceOrRole(
+            state || { controllerUserId: interaction.user.id, textChannel: interaction.channel },
+            'Không tìm thấy voice channel để treo 24/24.'
+        );
+        return '⚠️ Bạn cần vào một **Voice Channel** (hoặc chọn voice channel) trước khi bật treo 24/24!';
+    }
+
+    if (!state) {
+        const player = createAudioPlayer();
+        state = {
+            guildId: guild.id,
+            client: interaction.client,
+            connection: null,
+            player,
+            queue: [],
+            current: null,
+            loopMode: 'off',
+            skipVotes: new Set(),
+            stopVotes: new Set(),
+            textChannel: interaction.channel,
+            controllerUserId: interaction.user.id,
+            homeChannelId: voiceChannel.id,
+            stay247: true,
+            _manualStopping: false,
+            _notifiedMissingVoice: false,
+            _cleanup: null
+        };
+
+        player.on(AudioPlayerStatus.Idle, () => {
+            playNext(guild.id, { forceAdvance: false }).catch(() => {});
+        });
+
+        player.on('error', err => {
+            console.error('[Music] AudioPlayer error:', err.message || err);
+            playNext(guild.id, { forceAdvance: true }).catch(() => {});
+        });
+
+        guildQueues.set(guild.id, state);
+    } else {
+        state.client = interaction.client || state.client;
+        state.textChannel = interaction.channel;
+        state.controllerUserId = interaction.user.id;
+        state.homeChannelId = voiceChannel.id;
+        state.stay247 = true;
+        state._manualStopping = false;
+    }
+
+    const connRes = await connectToVoiceChannelSafe(guild, voiceChannel.id, state);
+    if (connRes.error) {
+        return connRes.error;
+    }
+
+    state.connection = connRes.connection;
+    return `🌙 Đã bật **treo voice 24/24** tại <#${voiceChannel.id}> (điều khiển bởi <@${interaction.user.id}>). Nếu ai kéo bot sang voice khác, bot sẽ tự quay lại <#${voiceChannel.id}>.`;
+}
+
 function setLoopMode(guildId, mode) {
     const state = guildQueues.get(guildId);
     if (!state) return null;
@@ -512,7 +743,7 @@ function removeQueueItemAt(guildId, index) {
 
 async function playNext(guildId, { forceAdvance = false } = {}) {
     const state = guildQueues.get(guildId);
-    if (!state) return;
+    if (!state || state._manualStopping) return;
 
     if (state._cleanup) {
         state._cleanup();
@@ -543,7 +774,9 @@ async function playNext(guildId, { forceAdvance = false } = {}) {
     state.current = nextTrack;
 
     try {
-        await entersState(state.connection, VoiceConnectionStatus.Ready, 15_000);
+        if (state.connection) {
+            await entersState(state.connection, VoiceConnectionStatus.Ready, 15_000);
+        }
 
         const ytdlpBin = await ensureYtDlpReady();
         const { stream, cleanup } = createStreamFromQuery(
@@ -581,28 +814,35 @@ async function playNext(guildId, { forceAdvance = false } = {}) {
     }
 }
 
-async function enqueueAndPlay(interaction, track) {
-    const voiceChannel = interaction.member?.voice?.channel;
-    if (!voiceChannel) {
-        return '⚠️ Bạn cần vào một **Voice Channel** trước khi dùng lệnh phát nhạc!';
+async function ensureGuildMusicState(interaction) {
+    if (interaction.client) {
+        attachVoiceMoveGuard(interaction.client);
     }
 
     let state = guildQueues.get(interaction.guildId);
 
-    if (!state) {
-        const connection = joinVoiceChannel({
-            channelId: voiceChannel.id,
-            guildId: interaction.guildId,
-            adapterCreator: interaction.guild.voiceAdapterCreator,
-            selfDeaf: true
-        });
+    // Ưu tiên voice đang treo 24/24 nếu có; nếu chưa có thì dùng voice của người gọi lệnh
+    const targetVoiceChannel =
+        (state?.stay247 && state?.homeChannelId
+            ? interaction.guild.channels.cache.get(state.homeChannelId) ||
+              (await interaction.guild.channels.fetch(state.homeChannelId).catch(() => null))
+            : null) || interaction.member?.voice?.channel;
 
+    if (!targetVoiceChannel || !targetVoiceChannel.isVoiceBased()) {
+        await notifyControllerMissingVoiceOrRole(
+            state || { controllerUserId: interaction.user.id, textChannel: interaction.channel },
+            'Không tìm thấy voice channel để phát nhạc.'
+        );
+        return { error: '⚠️ Bạn cần vào một **Voice Channel** (hoặc bật treo voice 24/24 trước) để dùng lệnh phát nhạc!' };
+    }
+
+    if (!state) {
         const player = createAudioPlayer();
-        connection.subscribe(player);
 
         state = {
             guildId: interaction.guildId,
-            connection,
+            client: interaction.client,
+            connection: null,
             player,
             queue: [],
             current: null,
@@ -610,6 +850,11 @@ async function enqueueAndPlay(interaction, track) {
             skipVotes: new Set(),
             stopVotes: new Set(),
             textChannel: interaction.channel,
+            controllerUserId: interaction.user.id,
+            homeChannelId: targetVoiceChannel.id,
+            stay247: false,
+            _manualStopping: false,
+            _notifiedMissingVoice: false,
             _cleanup: null
         };
 
@@ -622,29 +867,35 @@ async function enqueueAndPlay(interaction, track) {
             playNext(interaction.guildId, { forceAdvance: true }).catch(() => {});
         });
 
-        connection.on(VoiceConnectionStatus.Disconnected, async () => {
-            try {
-                await Promise.race([
-                    entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
-                    entersState(connection, VoiceConnectionStatus.Connecting, 5_000)
-                ]);
-            } catch {
-                stopAndLeave(interaction.guildId);
-            }
-        });
-
         guildQueues.set(interaction.guildId, state);
-    } else if (state.connection.joinConfig.channelId !== voiceChannel.id) {
-        state.connection = joinVoiceChannel({
-            channelId: voiceChannel.id,
-            guildId: interaction.guildId,
-            adapterCreator: interaction.guild.voiceAdapterCreator,
-            selfDeaf: true
-        });
-        state.connection.subscribe(state.player);
+    } else {
+        state.client = interaction.client || state.client;
+        state.textChannel = interaction.channel;
+        state._manualStopping = false;
+
+        // Nếu chưa bật 24/24 thì cập nhật controllerUserId thành người gọi lệnh mới
+        if (!state.stay247) {
+            state.controllerUserId = interaction.user.id;
+            state.homeChannelId = targetVoiceChannel.id;
+        }
     }
 
-    state.textChannel = interaction.channel;
+    const activeChannelId = state.stay247 && state.homeChannelId
+        ? state.homeChannelId
+        : targetVoiceChannel.id;
+
+    const connRes = await connectToVoiceChannelSafe(interaction.guild, activeChannelId, state);
+    if (connRes.error) {
+        return { error: connRes.error };
+    }
+
+    state.connection = connRes.connection;
+    return { state };
+}
+
+async function enqueueAndPlay(interaction, track) {
+    const { state, error } = await ensureGuildMusicState(interaction);
+    if (error) return error;
 
     const enrichedTrack = {
         ...track,
@@ -657,10 +908,35 @@ async function enqueueAndPlay(interaction, track) {
 
     if (wasIdle) {
         await playNext(interaction.guildId, { forceAdvance: true });
-        return `▶️ Đã thêm và đang phát: **${enrichedTrack.title}** (bởi <@${interaction.user.id}>)`;
+        return `▶️ Đã thêm và đang phát trong <#${state.homeChannelId}>: **${enrichedTrack.title}** (bởi <@${interaction.user.id}>)`;
     }
 
-    return `➕ Đã thêm vào hàng đợi (#${state.queue.length}): **${enrichedTrack.title}** (bởi <@${interaction.user.id}>)`;
+    return `➕ Đã thêm vào hàng đợi (#${state.queue.length}) tại <#${state.homeChannelId}>: **${enrichedTrack.title}** (bởi <@${interaction.user.id}>)`;
+}
+
+async function enqueueManyAndPlay(interaction, tracks, playlistTitle = 'Spotify Playlist') {
+    if (!Array.isArray(tracks) || tracks.length === 0) {
+        return '⚠️ Không tìm thấy bài hát nào hợp lệ trong playlist này.';
+    }
+
+    const { state, error } = await ensureGuildMusicState(interaction);
+    if (error) return error;
+
+    const enrichedTracks = tracks.map(t => ({
+        ...t,
+        requesterId: interaction.user.id,
+        requesterTag: interaction.user.username
+    }));
+
+    const wasIdle = !state.current && state.queue.length === 0;
+    state.queue.push(...enrichedTracks);
+
+    if (wasIdle) {
+        await playNext(interaction.guildId, { forceAdvance: true });
+        return `📑 Đã thêm **${enrichedTracks.length} bài** từ **${playlistTitle}** và đang phát tại <#${state.homeChannelId}>: **${enrichedTracks[0].title}** (bởi <@${interaction.user.id}>)`;
+    }
+
+    return `📑 Đã thêm **${enrichedTracks.length} bài** từ **${playlistTitle}** vào cuối hàng đợi tại <#${state.homeChannelId}> (tổng chờ: **${state.queue.length}** bài, bởi <@${interaction.user.id}>)`;
 }
 
 function handleSkipCommand(guildId, userId) {
@@ -669,7 +945,7 @@ function handleSkipCommand(guildId, userId) {
         return { status: 'no_playing' };
     }
 
-    const isRequester = state.current.requesterId === userId;
+    const isRequester = state.current.requesterId === userId || state.controllerUserId === userId;
     state.skipVotes.add(userId);
 
     if (isRequester || state.skipVotes.size >= VOTE_THRESHOLD) {
@@ -694,47 +970,93 @@ function handleStopCommand(guildId, userId) {
         return { status: 'no_playing' };
     }
 
-    const isRequester = state.current && state.current.requesterId === userId;
-    state.stopVotes.add(userId);
-
-    if (isRequester || state.stopVotes.size >= VOTE_THRESHOLD) {
-        stopAndLeave(guildId);
+    if (state.controllerUserId && state.controllerUserId !== userId) {
         return {
-            status: 'stopped',
-            byRequester: isRequester
+            status: 'not_controller',
+            controllerUserId: state.controllerUserId
         };
     }
 
+    const clearedOnly = stopAndLeave(guildId, { force: false });
     return {
-        status: 'voted',
-        votes: state.stopVotes.size,
-        needed: VOTE_THRESHOLD
+        status: 'stopped',
+        stayedInVoice: Boolean(state.stay247),
+        clearedOnly
     };
 }
 
-function stopAndLeave(guildId) {
+function stopAndLeave(guildId, { force = false } = {}) {
     const state = guildQueues.get(guildId);
     if (!state) return false;
+
+    // Xóa toàn bộ nhạc và dừng luồng phát hiện tại
     state.queue = [];
     state.current = null;
     state.skipVotes.clear();
     state.stopVotes.clear();
+
     if (state._cleanup) {
         state._cleanup();
         state._cleanup = null;
     }
+
     try { state.player.stop(true); } catch {}
-    try { state.connection.destroy(); } catch {}
+
+    // Nếu stay 24/24 đang bật và không ép rời phòng: chỉ xóa nhạc, giữ nguyên voice
+    if (state.stay247 && !force) {
+        state._manualStopping = false;
+        if (state.homeChannelId && state.connection && state.client) {
+            const guild = state.client.guilds.cache.get(guildId);
+            if (guild) {
+                restoreHomeVoiceChannel(guild, state).catch(() => {});
+            }
+        }
+        return true;
+    }
+
+    // Nếu stay 24/24 đang tắt hoặc ép rời: mới thoát hẳn voice và xóa state
+    state._manualStopping = true;
+    state.stay247 = false;
+    try { state.connection?.destroy(); } catch {}
+    guildQueues.delete(guildId);
+    return true;
+}
+
+function stopAndLeave(guildId, { force = false } = {}) {
+    const state = guildQueues.get(guildId);
+    if (!state) return false;
+
+    if (state.stay247 && !force) {
+        return false;
+    }
+
+    state._manualStopping = true;
+    state.stay247 = false;
+    state.queue = [];
+    state.current = null;
+    state.skipVotes.clear();
+    state.stopVotes.clear();
+
+    if (state._cleanup) {
+        state._cleanup();
+        state._cleanup = null;
+    }
+
+    try { state.player.stop(true); } catch {}
+    try { state.connection?.destroy(); } catch {}
     guildQueues.delete(guildId);
     return true;
 }
 
 module.exports = {
     getGuildQueue,
+    setStay247,
+    attachVoiceMoveGuard,
     setLoopMode,
     getLoopMode,
     removeQueueItemAt,
     enqueueAndPlay,
+    enqueueManyAndPlay,
     handleSkipCommand,
     handleStopCommand,
     stopAndLeave
