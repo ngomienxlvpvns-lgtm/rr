@@ -17,7 +17,6 @@ const execFileAsync = promisify(execFile);
 
 const VOTE_THRESHOLD = 2;
 const LINUX_YTDLP_PATH = '/tmp/yt-dlp';
-// Dùng nightly build để có bản vá YouTube extractor sớm nhất khi YouTube đổi ytcfg
 const LINUX_YTDLP_URL =
     'https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp_linux';
 
@@ -85,19 +84,34 @@ async function ensureYtDlpReady() {
     return downloadingYtDlpPromise;
 }
 
-function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary()) {
-    const target = /^https?:\/\//i.test(queryOrUrl)
-        ? queryOrUrl
-        : `ytsearch1:${queryOrUrl}`;
+function buildStreamTarget(queryOrUrl) {
+    if (/^https?:\/\//i.test(queryOrUrl)) {
+        return queryOrUrl;
+    }
+    const cleaned = queryOrUrl
+        .replace(/^(ytsearch\d*:|scsearch\d*:)/i, '')
+        .trim();
+    return `scsearch1:${cleaned || queryOrUrl}`;
+}
 
-    const ytdlp = spawn(ytdlpBin, [
+function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary()) {
+    const target = buildStreamTarget(queryOrUrl);
+    const isYouTube = /(?:youtube\.com|youtu\.be)/i.test(target);
+
+    const args = [
         '-f', 'ba/b',
         '-o', '-',
         '--no-playlist',
-        '--no-warnings',
-        '--extractor-args', 'youtube:player_client=android_vr,android,tv_embedded',
-        target
-    ]);
+        '--no-warnings'
+    ];
+
+    if (isYouTube) {
+        args.push('--extractor-args', 'youtube:player_client=tv_embedded,mweb,web');
+    }
+
+    args.push(target);
+
+    const ytdlp = spawn(ytdlpBin, args);
 
     const ffmpeg = spawn(ffmpegPath || 'ffmpeg', [
         '-i', 'pipe:0',
@@ -121,11 +135,7 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary()) {
 
     ytdlp.on('close', code => {
         if (code !== 0 && code !== null) {
-            const trimmedErr = ytdlpErr.trim();
-            if (trimmedErr.includes('new_player_ytcfg')) {
-                console.error('[Music][yt-dlp] Lỗi extractor YouTube (new_player_ytcfg) — cần bản yt-dlp mới hơn hoặc đổi player_client.');
-            }
-            console.error(`[Music][yt-dlp exit ${code}]`, trimmedErr);
+            console.error(`[Music][yt-dlp exit ${code}]`, ytdlpErr.trim());
         }
     });
 
