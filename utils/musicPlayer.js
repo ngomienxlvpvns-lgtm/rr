@@ -18,6 +18,10 @@ const ffmpegPath = require('ffmpeg-static');
 const execFileAsync = promisify(execFile);
 
 const VOTE_THRESHOLD = 2;
+const PCM_BYTES_PER_SECOND = 48000 * 2 * 2; // 192,000 bytes/s (s16le 48kHz stereo)
+const MIN_FULL_SECONDS = 35;
+const MIN_FULL_BYTES = PCM_BYTES_PER_SECOND * MIN_FULL_SECONDS;
+
 const LINUX_YTDLP_PATH = '/tmp/yt-dlp';
 const LINUX_YTDLP_URL =
     'https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp_linux';
@@ -25,6 +29,10 @@ const LINUX_YTDLP_URL =
 const guildQueues = new Map();
 let downloadingYtDlpPromise = null;
 let voiceGuardAttached = false;
+let spotifyAnonTokenCache = {
+    token: null,
+    expiresAt: 0
+};
 
 function getGuildQueue(guildId) {
     return guildQueues.get(guildId) || null;
@@ -114,12 +122,244 @@ function sanitizeMusicQuery(raw, { simplifyTitle = false } = {}) {
     return text;
 }
 
+function parseSpotifyUrl(rawUrl) {
+    if (!rawUrl) return null;
+    const cleaned = String(rawUrl).trim();
+    const match = cleaned.match(
+        /https?:\/\/open\.spotify\.com\/(?:intl-[a-z-]+\/)?(?:user\/[^/]+\/)?(track|playlist|album)\/([a-zA-Z0-9]+)/i
+    );
+    if (!match) return null;
+    return {
+        type: match[1].toLowerCase(),
+        id: match[2],
+        cleanUrl: `https://open.spotify.com/${match[1].toLowerCase()}/${match[2]}`,
+        queryPart: cleaned.includes('?') ? cleaned.slice(cleaned.indexOf('?')) : ''
+    };
+}
+
+async function resolveSpotifyTrackTitle(spotifyUrl) {
+    const parsed = parseSpotifyUrl(spotifyUrl);
+    if (!parsed || parsed.type !== 'track') return null;
+
+    try {
+        const oembedEndpoint = `https://open.spotify.com/oembed?url=${encodeURIComponent(parsed.cleanUrl)}`;
+        const res = await fetch(oembedEndpoint, {
+            headers: { 'User-Agent': 'Mozilla/5.0' }
+        });
+        if (res.ok) {
+            const data = await res.json();
+            if (data?.title) {
+                return String(data.title).trim();
+            }
+        }
+    } catch {}
+
+    try {
+        const embedUrl = `https://open.spotify.com/embed/track/${parsed.id}`;
+        const res = await fetch(embedUrl, {
+            headers: { 'User-Agent': 'Mozilla/5.0' }
+        });
+        if (res.ok) {
+            const html = await res.text();
+            const nextDataMatch = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/i);
+            if (nextDataMatch) {
+                const json = JSON.parse(nextDataMatch[1]);
+                const entity =
+                    json?.props?.pageProps?.state?.data?.entity ||
+                    json?.props?.pageProps?.state?.data ||
+                    null;
+                const title = String(entity?.name || entity?.title || '').trim();
+                const artists = Array.isArray(entity?.artists)
+                    ? entity.artists.map(a => a?.name).filter(Boolean).join(', ')
+                    : String(entity?.subtitle || '').trim();
+                if (title) {
+                    return artists ? `${title} - ${artists}` : title;
+                }
+            }
+        }
+    } catch {}
+
+    return null;
+}
+
+async function resolveSpotifyCollection(spotifyUrl) {
+    const parsed = parseSpotifyUrl(spotifyUrl);
+    if (!parsed || (parsed.type !== 'playlist' && parsed.type !== 'album')) {
+        return null;
+    }
+
+    let collectionTitle = `Spotify ${parsed.type === 'album' ? 'Album' : 'Playlist'}`;
+    let tracks = [];
+
+    try {
+        const embedUrl = `https://open.spotify.com/embed/${parsed.type}/${parsed.id}${parsed.queryPart}`;
+        const res = await fetch(embedUrl, {
+            headers: { 'User-Agent': 'Mozilla/5.0' }
+        });
+        if (res.ok) {
+            const html = await res.text();
+            const nextDataMatch = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/i);
+            if (nextDataMatch) {
+                const json = JSON.parse(nextDataMatch[1]);
+                const entity =
+                    json?.props?.pageProps?.state?.data?.entity ||
+                    json?.props?.pageProps?.state?.data ||
+                    null;
+
+                if (entity?.name || entity?.title) {
+                    collectionTitle = String(entity.name || entity.title).trim();
+                }
+
+                const rawTracks = Array.isArray(entity?.trackList) ? entity.trackList : [];
+                tracks = rawTracks
+                    .map(item => {
+                        const title = String(item?.title || '').trim();
+                        const artist = String(item?.subtitle || '').trim();
+                        if (!title) return null;
+                        const fullName = artist ? `${title} - ${artist}` : title;
+                        return {
+                            title: fullName,
+                            streamSource: fullName,
+                            sourceLabel: 'Spotify'
+                        };
+                    })
+                    .filter(Boolean);
+            }
+        }
+    } catch {}
+
+    if (tracks.length === 0) {
+        try {
+            const webUrl = `https://open.spotify.com/${parsed.type}/${parsed.id}${parsed.queryPart}`;
+            const webRes = await fetch(webUrl, {
+                headers: { 'User-Agent': 'Mozilla/5.0' }
+            });
+            if (webRes.ok) {
+                const webHtml = await webRes.text();
+                const ogTitleMatch = webHtml.match(/<meta property="og:title" content="([^"]+)"/i);
+                if (ogTitleMatch?.[1]) {
+                    collectionTitle = ogTitleMatch[1].trim();
+                }
+
+                const trackIds = [...new Set(
+                    [...webHtml.matchAll(/open\.spotify\.com\/track\/([a-zA-Z0-9]+)/g)].map(m => m[1])
+                )];
+
+                for (const trackId of trackIds.slice(0, 50)) {
+                    const resolvedName = await resolveSpotifyTrackTitle(`https://open.spotify.com/track/${trackId}`);
+                    if (resolvedName) {
+                        tracks.push({
+                            title: resolvedName,
+                            streamSource: resolvedName,
+                            sourceLabel: 'Spotify'
+                        });
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    return {
+        type: parsed.type,
+        title: collectionTitle,
+        tracks
+    };
+}
+
+async function getSpotifyWebAccessToken() {
+    if (spotifyAnonTokenCache.token && Date.now() < spotifyAnonTokenCache.expiresAt - 30_000) {
+        return spotifyAnonTokenCache.token;
+    }
+
+    try {
+        const res = await fetch('https://open.spotify.com/get_access_token?reason=transport&productType=web_player', {
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+            }
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (data?.accessToken) {
+            spotifyAnonTokenCache = {
+                token: data.accessToken,
+                expiresAt: Number(data.accessTokenExpirationTimestampMs) || (Date.now() + 15 * 60 * 1000)
+            };
+            return data.accessToken;
+        }
+    } catch {}
+
+    return null;
+}
+
+async function searchSpotifyTrackByQuery(query) {
+    const cleanQuery = sanitizeMusicQuery(query, { simplifyTitle: false });
+    if (!cleanQuery) return null;
+
+    try {
+        const token = await getSpotifyWebAccessToken();
+        if (token) {
+            const searchUrl =
+                `https://api.spotify.com/v1/search?q=${encodeURIComponent(cleanQuery)}` +
+                `&type=track&limit=3`;
+            const res = await fetch(searchUrl, {
+                headers: {
+                    Authorization: `Bearer ${token}`,
+                    'User-Agent': 'Mozilla/5.0'
+                }
+            });
+
+            if (res.ok) {
+                const data = await res.json();
+                const items = data?.tracks?.items || [];
+                const top = items[0];
+                if (top?.name) {
+                    const artists = Array.isArray(top.artists)
+                        ? top.artists.map(a => a?.name).filter(Boolean).join(', ')
+                        : '';
+                    const fullTitle = artists ? `${top.name} - ${artists}` : top.name;
+                    return {
+                        title: fullTitle,
+                        spotifyUrl: top.external_urls?.spotify || null,
+                        durationMs: top.duration_ms || 0
+                    };
+                }
+            }
+        }
+    } catch {}
+
+    try {
+        const pageUrl = `https://open.spotify.com/search/${encodeURIComponent(cleanQuery)}`;
+        const res = await fetch(pageUrl, {
+            headers: { 'User-Agent': 'Mozilla/5.0' }
+        });
+        if (res.ok) {
+            const html = await res.text();
+            const match = html.match(/open\.spotify\.com\/track\/([a-zA-Z0-9]+)/);
+            if (match?.[1]) {
+                const trackUrl = `https://open.spotify.com/track/${match[1]}`;
+                const resolved = await resolveSpotifyTrackTitle(trackUrl);
+                if (resolved) {
+                    return {
+                        title: resolved,
+                        spotifyUrl: trackUrl,
+                        durationMs: 0
+                    };
+                }
+            }
+        }
+    } catch {}
+
+    return null;
+}
+
 function runYtDlpToFfmpeg(ytdlpBin, target, extraArgs, outStream, onDone) {
     const args = [
         '-f', 'ba/b',
         '-o', '-',
         '--no-playlist',
         '--no-warnings',
+        '--retries', '5',
+        '--fragment-retries', '5',
         ...extraArgs,
         target
     ];
@@ -136,7 +376,7 @@ function runYtDlpToFfmpeg(ytdlpBin, target, extraArgs, outStream, onDone) {
     ]);
 
     let ytdlpErr = '';
-    let hasAudioBytes = false;
+    let totalAudioBytes = 0;
 
     ytdlp.stderr.on('data', chunk => {
         ytdlpErr += chunk.toString();
@@ -149,7 +389,7 @@ function runYtDlpToFfmpeg(ytdlpBin, target, extraArgs, outStream, onDone) {
 
     ffmpeg.stdout.on('data', chunk => {
         if (chunk && chunk.length > 0) {
-            hasAudioBytes = true;
+            totalAudioBytes += chunk.length;
         }
     });
 
@@ -168,13 +408,21 @@ function runYtDlpToFfmpeg(ytdlpBin, target, extraArgs, outStream, onDone) {
         try { ffmpeg.stdout.unpipe(outStream); } catch {}
         try { ytdlp.kill('SIGKILL'); } catch {}
         try { ffmpeg.kill('SIGKILL'); } catch {}
-        onDone(ok && hasAudioBytes, errText);
+
+        const approxSeconds = totalAudioBytes / PCM_BYTES_PER_SECOND;
+        if (ok && approxSeconds > 0 && approxSeconds < MIN_FULL_SECONDS) {
+            console.warn(`[Music] Bản này chỉ dài ~${Math.round(approxSeconds)}s (nghi bản preview 30s), chuyển nguồn khác...`);
+            onDone(false, 'PREVIEW_30S');
+            return;
+        }
+
+        onDone(ok && totalAudioBytes > 0, errText);
     };
 
     ytdlp.on('close', code => {
         const trimmedErr = ytdlpErr.trim();
         if (code === 0) {
-            setTimeout(() => finish(true, trimmedErr), 250);
+            setTimeout(() => finish(true, trimmedErr), 300);
         } else {
             if (trimmedErr) {
                 console.error(`[Music][yt-dlp exit ${code}]`, trimmedErr);
@@ -217,7 +465,7 @@ function runDirectUrlToFfmpeg(directAudioUrl, outStream, onDone) {
         'pipe:1'
     ]);
 
-    let hasAudioBytes = false;
+    let totalAudioBytes = 0;
 
     ffmpeg.stderr.on('data', chunk => {
         const msg = chunk.toString().trim();
@@ -226,7 +474,7 @@ function runDirectUrlToFfmpeg(directAudioUrl, outStream, onDone) {
 
     ffmpeg.stdout.on('data', chunk => {
         if (chunk && chunk.length > 0) {
-            hasAudioBytes = true;
+            totalAudioBytes += chunk.length;
         }
     });
 
@@ -240,7 +488,15 @@ function runDirectUrlToFfmpeg(directAudioUrl, outStream, onDone) {
         finished = true;
         try { ffmpeg.stdout.unpipe(outStream); } catch {}
         try { ffmpeg.kill('SIGKILL'); } catch {}
-        onDone(ok && hasAudioBytes);
+
+        const approxSeconds = totalAudioBytes / PCM_BYTES_PER_SECOND;
+        if (ok && approxSeconds > 0 && approxSeconds < MIN_FULL_SECONDS) {
+            console.warn(`[Music] Direct stream chỉ dài ~${Math.round(approxSeconds)}s (nghi preview), thử nguồn khác...`);
+            onDone(false);
+            return;
+        }
+
+        onDone(ok && totalAudioBytes > 0);
     };
 
     ffmpeg.on('close', code => {
@@ -260,6 +516,61 @@ function runDirectUrlToFfmpeg(directAudioUrl, outStream, onDone) {
     };
 }
 
+function probeAndPipeAttempt(runnerFn, targetOutStream, cancelSignal) {
+    return new Promise(resolve => {
+        const probeStream = new PassThrough();
+        const bufferedChunks = [];
+        let bufferedBytes = 0;
+        let unlocked = false;
+        let stopAttempt = null;
+
+        const flushToMain = () => {
+            if (unlocked || cancelSignal.cancelled || targetOutStream.destroyed) return;
+            unlocked = true;
+            for (const c of bufferedChunks) {
+                targetOutStream.write(c);
+            }
+            bufferedChunks.length = 0;
+            probeStream.pipe(targetOutStream, { end: false });
+        };
+
+        probeStream.on('data', chunk => {
+            if (cancelSignal.cancelled || targetOutStream.destroyed) return;
+            if (!unlocked) {
+                bufferedChunks.push(chunk);
+                bufferedBytes += chunk.length;
+                if (bufferedBytes >= MIN_FULL_BYTES) {
+                    flushToMain();
+                }
+            }
+        });
+
+        probeStream.on('error', () => {});
+
+        stopAttempt = runnerFn(probeStream, (success, errText) => {
+            if (cancelSignal.cancelled) {
+                resolve({ ok: false, errText, stop: stopAttempt });
+                return;
+            }
+
+            if (unlocked) {
+                try { probeStream.unpipe(targetOutStream); } catch {}
+                resolve({ ok: true, errText, stop: stopAttempt });
+                return;
+            }
+
+            bufferedChunks.length = 0;
+            try { probeStream.destroy(); } catch {}
+            resolve({ ok: false, errText, stop: stopAttempt });
+        });
+
+        cancelSignal.currentStop = () => {
+            if (stopAttempt) stopAttempt();
+            try { probeStream.destroy(); } catch {}
+        };
+    });
+}
+
 async function resolveYouTubeTitleForFallback(ytUrl) {
     try {
         const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(ytUrl)}&format=json`;
@@ -274,19 +585,35 @@ async function resolveYouTubeTitleForFallback(ytUrl) {
     }
 }
 
-async function listSoundCloudUrls(ytdlpBin, query, limit = 5) {
+async function listSoundCloudUrls(ytdlpBin, query, limit = 8) {
     try {
         const { stdout } = await execFileAsync(ytdlpBin, [
             `scsearch${limit}:${query}`,
             '--flat-playlist',
-            '--print', '%(webpage_url)s',
+            '--print', '%(duration)s\t%(webpage_url)s',
             '--no-warnings'
         ], { timeout: 20_000 });
 
-        return stdout
+        const parsed = stdout
             .split(/\r?\n/)
-            .map(s => s.trim())
-            .filter(s => /^https?:\/\//i.test(s));
+            .map(line => line.trim())
+            .filter(Boolean)
+            .map(line => {
+                const [durStr, url] = line.split('\t');
+                const duration = Number(durStr);
+                return {
+                    duration: Number.isFinite(duration) ? duration : 0,
+                    url: (url || '').trim()
+                };
+            })
+            .filter(item => /^https?:\/\//i.test(item.url));
+
+        const fullTracks = parsed.filter(item => item.duration === 0 || item.duration >= 75);
+        if (fullTracks.length > 0) {
+            return fullTracks.map(item => item.url);
+        }
+
+        return parsed.map(item => item.url);
     } catch (err) {
         console.error('[Music] Lỗi tìm kiếm SoundCloud:', err.message || err);
         return [];
@@ -313,7 +640,7 @@ async function searchAudiusStreamUrls(query, limit = 3) {
         const tracks = Array.isArray(searchData?.data) ? searchData.data : [];
 
         return tracks
-            .filter(t => t && t.id && t.is_streamable !== false)
+            .filter(t => t && t.id && t.is_streamable !== false && (!t.duration || t.duration >= 75))
             .slice(0, limit)
             .map(t => `${host}/v1/tracks/${encodeURIComponent(t.id)}/stream?app_name=LiearDiscordBot`);
     } catch (err) {
@@ -346,14 +673,13 @@ async function searchArchiveOrgUrls(query, limit = 3) {
 
 function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trackMeta = null) {
     const outStream = new PassThrough();
-    let cancelled = false;
-    let stopCurrentAttempt = null;
+    const cancelSignal = { cancelled: false, currentStop: null };
 
     const cleanup = () => {
-        cancelled = true;
-        if (stopCurrentAttempt) {
-            try { stopCurrentAttempt(); } catch {}
-            stopCurrentAttempt = null;
+        cancelSignal.cancelled = true;
+        if (cancelSignal.currentStop) {
+            try { cancelSignal.currentStop(); } catch {}
+            cancelSignal.currentStop = null;
         }
         try { outStream.destroy(); } catch {}
     };
@@ -363,26 +689,38 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trac
         const urlMatch = cleanedInput.match(/https?:\/\/[^\s]+/i);
         const extractedUrl = urlMatch ? urlMatch[0] : null;
         const isYouTubeUrl = Boolean(extractedUrl && /(?:youtube\.com|youtu\.be)/i.test(extractedUrl));
+        const spotifyParsed = extractedUrl ? parseSpotifyUrl(extractedUrl) : null;
 
         let searchQuery = '';
 
-        if (isYouTubeUrl) {
-            const titleFromMeta = trackMeta?.title && !/^https?:\/\//i.test(trackMeta.title)
-                ? trackMeta.title
-                : null;
-            const titleFromOembed = titleFromMeta || await resolveYouTubeTitleForFallback(extractedUrl);
+        if (spotifyParsed && spotifyParsed.type === 'track') {
+            const titleFromMeta =
+                trackMeta?.title && !/^https?:\/\//i.test(trackMeta.title)
+                    ? trackMeta.title
+                    : null;
+            const resolvedSpotify = titleFromMeta || (await resolveSpotifyTrackTitle(extractedUrl));
+            searchQuery = sanitizeMusicQuery(resolvedSpotify || cleanedInput, { simplifyTitle: true });
+            console.log(`[Music] Dò link Spotify track sang từ khóa đa nguồn: "${searchQuery}"`);
+        } else if (isYouTubeUrl) {
+            const titleFromMeta =
+                trackMeta?.title && !/^https?:\/\//i.test(trackMeta.title)
+                    ? trackMeta.title
+                    : null;
+            const titleFromOembed = titleFromMeta || (await resolveYouTubeTitleForFallback(extractedUrl));
             searchQuery = sanitizeMusicQuery(titleFromOembed || cleanedInput, { simplifyTitle: true });
             console.log(`[Music] Chuyển link YouTube sang tìm đa nguồn: "${searchQuery}"`);
-        } else if (extractedUrl) {
-            stopCurrentAttempt = runYtDlpToFfmpeg(
-                ytdlpBin,
-                extractedUrl,
-                [],
+        } else if (extractedUrl && !spotifyParsed) {
+            const directRes = await probeAndPipeAttempt(
+                (probeOut, done) => runYtDlpToFfmpeg(ytdlpBin, extractedUrl, [], probeOut, done),
                 outStream,
-                () => {
-                    if (!outStream.destroyed) outStream.end();
-                }
+                cancelSignal
             );
+            if (!outStream.destroyed) {
+                if (!directRes.ok && !cancelSignal.cancelled) {
+                    console.warn('[Music] Direct URL không đủ thời lượng/lỗi stream.');
+                }
+                outStream.end();
+            }
             return;
         } else {
             searchQuery = sanitizeMusicQuery(cleanedInput, { simplifyTitle: true }) || cleanedInput;
@@ -393,86 +731,77 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trac
             return;
         }
 
-        const scCandidates = await listSoundCloudUrls(ytdlpBin, searchQuery, 5);
+        const scCandidates = await listSoundCloudUrls(ytdlpBin, searchQuery, 8);
         for (const scUrl of scCandidates) {
-            if (cancelled || outStream.destroyed) return;
+            if (cancelSignal.cancelled || outStream.destroyed) return;
 
-            const ok = await new Promise(resolve => {
-                stopCurrentAttempt = runYtDlpToFfmpeg(
-                    ytdlpBin,
-                    scUrl,
-                    [],
-                    outStream,
-                    (success, errText) => {
-                        if (!success && /DRM protected/i.test(errText)) {
-                            console.warn(`[Music] SoundCloud dính DRM, thử bản tiếp theo: ${scUrl}`);
-                        }
-                        resolve(success);
-                    }
-                );
-            });
+            const res = await probeAndPipeAttempt(
+                (probeOut, done) => runYtDlpToFfmpeg(ytdlpBin, scUrl, [], probeOut, done),
+                outStream,
+                cancelSignal
+            );
 
-            if (ok) {
+            if (res.ok) {
                 if (!outStream.destroyed) outStream.end();
                 return;
             }
+            if (res.errText && /DRM protected/i.test(res.errText)) {
+                console.warn(`[Music] SoundCloud dính DRM, thử bản tiếp theo: ${scUrl}`);
+            }
         }
 
-        if (!cancelled && !outStream.destroyed) {
-            console.log(`[Music] SoundCloud không khả dụng/DRM, chuyển sang Audius: "${searchQuery}"`);
+        if (!cancelSignal.cancelled && !outStream.destroyed) {
+            console.log(`[Music] SoundCloud không có bản full phù hợp, chuyển sang Audius: "${searchQuery}"`);
             const audiusUrls = await searchAudiusStreamUrls(searchQuery, 3);
             for (const streamUrl of audiusUrls) {
-                if (cancelled || outStream.destroyed) return;
+                if (cancelSignal.cancelled || outStream.destroyed) return;
 
-                const ok = await new Promise(resolve => {
-                    stopCurrentAttempt = runDirectUrlToFfmpeg(
-                        streamUrl,
-                        outStream,
-                        success => resolve(success)
-                    );
-                });
+                const res = await probeAndPipeAttempt(
+                    (probeOut, done) => runDirectUrlToFfmpeg(streamUrl, probeOut, done),
+                    outStream,
+                    cancelSignal
+                );
 
-                if (ok) {
+                if (res.ok) {
                     if (!outStream.destroyed) outStream.end();
                     return;
                 }
             }
         }
 
-        if (!cancelled && !outStream.destroyed) {
-            console.log(`[Music] Audius không có kết quả, chuyển sang Archive.org: "${searchQuery}"`);
+        if (!cancelSignal.cancelled && !outStream.destroyed) {
+            console.log(`[Music] Audius không có bản full phù hợp, chuyển sang Archive.org: "${searchQuery}"`);
             const archiveUrls = await searchArchiveOrgUrls(searchQuery, 3);
             for (const arcUrl of archiveUrls) {
-                if (cancelled || outStream.destroyed) return;
+                if (cancelSignal.cancelled || outStream.destroyed) return;
 
-                const ok = await new Promise(resolve => {
-                    stopCurrentAttempt = runYtDlpToFfmpeg(
-                        ytdlpBin,
-                        arcUrl,
-                        [],
-                        outStream,
-                        success => resolve(success)
-                    );
-                });
+                const res = await probeAndPipeAttempt(
+                    (probeOut, done) => runYtDlpToFfmpeg(ytdlpBin, arcUrl, [], probeOut, done),
+                    outStream,
+                    cancelSignal
+                );
 
-                if (ok) {
+                if (res.ok) {
                     if (!outStream.destroyed) outStream.end();
                     return;
                 }
             }
         }
 
-        if (!cancelled && !outStream.destroyed && !isYouTubeUrl) {
+        if (!cancelSignal.cancelled && !outStream.destroyed && !isYouTubeUrl) {
             console.log(`[Music] Thử nguồn dự phòng cuối (YouTube): "${searchQuery}"`);
-            await new Promise(resolve => {
-                stopCurrentAttempt = runYtDlpToFfmpeg(
-                    ytdlpBin,
-                    `ytsearch1:${searchQuery}`,
-                    ['-f', 'ba/b', '--extractor-args', 'youtube:player_client=tv_embedded,web'],
-                    outStream,
-                    success => resolve(success)
-                );
-            });
+            await probeAndPipeAttempt(
+                (probeOut, done) =>
+                    runYtDlpToFfmpeg(
+                        ytdlpBin,
+                        `ytsearch1:${searchQuery}`,
+                        ['-f', 'ba/b', '--extractor-args', 'youtube:player_client=tv_embedded,web'],
+                        probeOut,
+                        done
+                    ),
+                outStream,
+                cancelSignal
+            );
         }
 
         if (!outStream.destroyed) {
@@ -904,13 +1233,43 @@ async function ensureGuildMusicState(interaction) {
 }
 
 async function enqueueAndPlay(interaction, track) {
+    const rawSource = String(track?.streamSource || track?.title || '').trim();
+    const isAnyUrl = /^https?:\/\//i.test(rawSource);
+    const spotifyParsed = isAnyUrl ? parseSpotifyUrl(rawSource) : null;
+
+    if (spotifyParsed && (spotifyParsed.type === 'playlist' || spotifyParsed.type === 'album')) {
+        const collection = await resolveSpotifyCollection(rawSource);
+        if (!collection || !Array.isArray(collection.tracks) || collection.tracks.length === 0) {
+            return '⚠️ Không lấy được bài hát nào từ link Spotify này (hãy kiểm tra playlist có đang để Private không).';
+        }
+        return enqueueManyAndPlay(interaction, collection.tracks, collection.title);
+    }
+
+    const resolvedTrack = { ...track };
+
+    if (spotifyParsed && spotifyParsed.type === 'track') {
+        const resolvedName = await resolveSpotifyTrackTitle(rawSource);
+        if (resolvedName) {
+            resolvedTrack.title = resolvedName;
+            resolvedTrack.streamSource = resolvedName;
+            resolvedTrack.sourceLabel = 'Spotify';
+        }
+    } else if (!isAnyUrl) {
+        const spotifyHit = await searchSpotifyTrackByQuery(rawSource);
+        if (spotifyHit?.title) {
+            resolvedTrack.title = spotifyHit.title;
+            resolvedTrack.streamSource = spotifyHit.title;
+            resolvedTrack.sourceLabel = 'Spotify';
+        }
+    }
+
     const { state, error } = await ensureGuildMusicState(interaction);
     if (error) return error;
 
     const gen = state._generation || 0;
 
     const enrichedTrack = {
-        ...track,
+        ...resolvedTrack,
         requesterId: interaction.user.id,
         requesterTag: interaction.user.username
     };
@@ -1050,6 +1409,10 @@ function stopAndLeave(guildId, { force = false } = {}) {
 
 module.exports = {
     getGuildQueue,
+    parseSpotifyUrl,
+    resolveSpotifyTrackTitle,
+    resolveSpotifyCollection,
+    searchSpotifyTrackByQuery,
     setStay247,
     attachVoiceMoveGuard,
     setLoopMode,
