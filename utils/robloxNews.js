@@ -9,6 +9,13 @@ const POLL_INTERVAL_MS = 10 * 60 * 1000; // Quét & kiểm tra mỗi 10 phút
 const MIN_PLAYERS = 1000;
 const MAX_POST_PER_TICK = 1;
 
+const ROBLOX_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    'Accept': 'application/json, text/plain, */*',
+    'Referer': 'https://www.roblox.com/',
+    'Origin': 'https://www.roblox.com'
+};
+
 const SEARCH_KEYWORDS = [
     'new',
     'update',
@@ -22,15 +29,88 @@ const SEARCH_KEYWORDS = [
     'combat'
 ];
 
+const POPULAR_TYPE_CONFIG = {
+    all: {
+        label: 'Tất cả thể loại (Tổng hợp)',
+        keywords: ['popular', 'trending', 'simulator', 'anime', 'horror', 'obby'],
+        useExplore: true
+    },
+    tower: {
+        label: 'Tower / Tower Defense',
+        keywords: ['tower', 'tower defense', 'td', 'tower of'],
+        useExplore: false
+    },
+    horror: {
+        label: 'Horror (Kinh dị)',
+        keywords: ['horror', 'scary', 'backrooms', 'mimic', 'doors'],
+        useExplore: false
+    },
+    anime: {
+        label: 'Anime',
+        keywords: ['anime', 'piece', 'jutsu', 'slayer', 'bizarre'],
+        useExplore: false
+    },
+    simulator: {
+        label: 'Simulator',
+        keywords: ['simulator', 'sim', 'clicker', 'pet simulator'],
+        useExplore: false
+    },
+    tycoon: {
+        label: 'Tycoon',
+        keywords: ['tycoon', 'factory tycoon', 'empire tycoon'],
+        useExplore: false
+    },
+    rng: {
+        label: 'RNG / Gacha',
+        keywords: ['rng', 'aura', 'roll', 'gacha'],
+        useExplore: false
+    },
+    obby: {
+        label: 'Obby / Parkour',
+        keywords: ['obby', 'parkour', 'difficulty chart obby', 'escape'],
+        useExplore: false
+    },
+    pvp: {
+        label: 'PvP / Battlegrounds / Fighting',
+        keywords: ['battlegrounds', 'pvp', 'fighting', 'combat', 'arena'],
+        useExplore: false
+    },
+    rpg: {
+        label: 'RPG / Adventure',
+        keywords: ['rpg', 'adventure', 'dungeon', 'quest', 'world'],
+        useExplore: false
+    },
+    survival: {
+        label: 'Survival (Sinh tồn)',
+        keywords: ['survival', 'survive', 'zombie', 'apocalypse'],
+        useExplore: false
+    },
+    fps: {
+        label: 'FPS / Shooter',
+        keywords: ['fps', 'shooter', 'gun', 'arsenal', 'sniper'],
+        useExplore: false
+    },
+    roleplay: {
+        label: 'Roleplay / Town & City',
+        keywords: ['rp', 'roleplay', 'brookhaven', 'city', 'life'],
+        useExplore: false
+    },
+    sports: {
+        label: 'Sports / Racing',
+        keywords: ['soccer', 'football', 'basketball', 'racing', 'drift'],
+        useExplore: false
+    }
+};
+
 let pollTimer = null;
 let isPolling = false;
 
 function createDefaultStore() {
     return {
-        guildChannels: {},    // { [guildId]: channelId }
-        notifiedByGuild: {},  // { [guildId]: number[] }
-        lastSentAtByGuild: {},// { [guildId]: number (ms timestamp) }
-        discoveredGames: {}   // { [universeId]: gameObj }
+        guildChannels: {},     // { [guildId]: channelId }
+        notifiedByGuild: {},   // { [guildId]: number[] }
+        lastSentAtByGuild: {}, // { [guildId]: number (ms timestamp) }
+        discoveredGames: {}    // { [universeId]: gameObj }
     };
 }
 
@@ -130,6 +210,7 @@ function setNewsChannel(guildId, channelId) {
     if (!Array.isArray(store.notifiedByGuild[guildId])) {
         store.notifiedByGuild[guildId] = [];
     }
+    delete store.lastSentAtByGuild[guildId];
     saveNewsData(store);
 }
 
@@ -144,9 +225,26 @@ function extractUniverseIds(payload, set = new Set()) {
         for (const item of payload) extractUniverseIds(item, set);
         return set;
     }
-    if (typeof payload.universeId === 'number' && payload.universeId > 0) {
-        set.add(Number(payload.universeId));
+
+    if (payload.universeId !== undefined && payload.universeId !== null) {
+        const uid = Number(payload.universeId);
+        if (Number.isFinite(uid) && uid > 0) {
+            set.add(uid);
+        }
     }
+
+    // Một số payload game trả rootPlaceId hoặc gameSetTargetId kèm id là universeId
+    if (
+        (payload.rootPlaceId !== undefined || payload.placeId !== undefined || payload.playerCount !== undefined) &&
+        payload.id !== undefined &&
+        payload.id !== null
+    ) {
+        const uid = Number(payload.id);
+        if (Number.isFinite(uid) && uid > 0) {
+            set.add(uid);
+        }
+    }
+
     for (const val of Object.values(payload)) {
         if (val && typeof val === 'object') extractUniverseIds(val, set);
     }
@@ -194,6 +292,22 @@ async function fetchFromExploreApi(idsSet) {
     }
 }
 
+async function searchRobloxIdsByKeywords(keywords, idsSet) {
+    for (const kw of keywords) {
+        try {
+            const url =
+                `https://apis.roblox.com/search-api/omni-search` +
+                `?searchQuery=${encodeURIComponent(kw)}&pageToken=&sessionId=${encodeURIComponent(crypto.randomUUID())}&pageType=all`;
+            const res = await fetch(url, {
+                headers: ROBLOX_HEADERS
+            });
+            if (!res.ok) continue;
+            const json = await res.json().catch(() => null);
+            extractUniverseIds(json, idsSet);
+        } catch {}
+    }
+}
+
 async function fetchFromOmniSearch(idsSet) {
     const offset = Math.floor(Date.now() / POLL_INTERVAL_MS) % SEARCH_KEYWORDS.length;
     const picked = [
@@ -202,19 +316,7 @@ async function fetchFromOmniSearch(idsSet) {
         SEARCH_KEYWORDS[(offset + 2) % SEARCH_KEYWORDS.length]
     ];
 
-    for (const kw of picked) {
-        try {
-            const url =
-                `https://apis.roblox.com/search-api/omni-search` +
-                `?searchQuery=${encodeURIComponent(kw)}&pageToken=&sessionId=${encodeURIComponent(crypto.randomUUID())}&pageType=all`;
-            const res = await fetch(url, {
-                headers: { 'User-Agent': 'Mozilla/5.0' }
-            });
-            if (!res.ok) continue;
-            const json = await res.json().catch(() => null);
-            extractUniverseIds(json, idsSet);
-        } catch {}
-    }
+    await searchRobloxIdsByKeywords(picked, idsSet);
 }
 
 async function fetchGamesMetadata(universeIds) {
@@ -295,6 +397,60 @@ function buildGameNewsEmbed(game) {
     return embed;
 }
 
+async function getPopularRobloxGamesByType(typeKey = 'all', limit = 20) {
+    const normalizedKey = String(typeKey || 'all').toLowerCase();
+    const cfg = POPULAR_TYPE_CONFIG[normalizedKey] || POPULAR_TYPE_CONFIG.all;
+
+    const candidateSet = new Set();
+    if (cfg.useExplore) {
+        await fetchFromExploreApi(candidateSet);
+    }
+    await searchRobloxIdsByKeywords(cfg.keywords, candidateSet);
+
+    const store = loadNewsData();
+    if (normalizedKey === 'all') {
+        for (const g of Object.values(store.discoveredGames || {})) {
+            if (g?.universeId) candidateSet.add(Number(g.universeId));
+        }
+    } else {
+        const kwLower = cfg.keywords.map(k => k.toLowerCase());
+        for (const g of Object.values(store.discoveredGames || {})) {
+            const nameLower = String(g?.name || '').toLowerCase();
+            if (g?.universeId && kwLower.some(k => nameLower.includes(k))) {
+                candidateSet.add(Number(g.universeId));
+            }
+        }
+    }
+
+    const candidateIds = Array.from(candidateSet).slice(0, 120);
+    if (!candidateIds.length) {
+        return {
+            typeKey: normalizedKey,
+            label: cfg.label,
+            games: []
+        };
+    }
+
+    const metadataList = await fetchGamesMetadata(candidateIds);
+
+    const uniqueMap = new Map();
+    for (const g of metadataList) {
+        if (!g?.universeId) continue;
+        uniqueMap.set(Number(g.universeId), g);
+    }
+
+    const sortedGames = Array.from(uniqueMap.values())
+        .filter(g => (g.playing || 0) > 0)
+        .sort((a, b) => (b.playing || 0) - (a.playing || 0))
+        .slice(0, limit);
+
+    return {
+        typeKey: normalizedKey,
+        label: cfg.label,
+        games: sortedGames
+    };
+}
+
 async function checkAndPostRobloxNews(client, { initialSilentSeed = false } = {}) {
     if (isPolling) return;
     isPolling = true;
@@ -336,7 +492,6 @@ async function checkAndPostRobloxNews(client, { initialSilentSeed = false } = {}
             storeDirty = true;
         }
 
-        // Gộp thêm các game đã lưu trước đó trong discoveredGames nếu vẫn >= MIN_PLAYERS để có hàng chờ đều đặn
         const qualifiedMap = new Map();
         for (const g of qualifiedGames) {
             qualifiedMap.set(Number(g.universeId), g);
@@ -365,13 +520,10 @@ async function checkAndPostRobloxNews(client, { initialSilentSeed = false } = {}
                     store.notifiedByGuild[guildId] = [];
                 }
                 const sentSet = new Set(store.notifiedByGuild[guildId].map(Number));
-                for (const g of orderedCandidates) {
+                for (const g of orderedCandidates.slice(0, 3)) {
                     sentSet.add(Number(g.universeId));
                 }
                 store.notifiedByGuild[guildId] = Array.from(sentSet).slice(-800);
-                if (!store.lastSentAtByGuild[guildId]) {
-                    store.lastSentAtByGuild[guildId] = Date.now();
-                }
             }
             saveNewsData(store);
             return;
@@ -388,10 +540,15 @@ async function checkAndPostRobloxNews(client, { initialSilentSeed = false } = {}
             if (!Array.isArray(store.notifiedByGuild[guildId])) {
                 store.notifiedByGuild[guildId] = [];
             }
-            const sentSet = new Set(store.notifiedByGuild[guildId].map(Number));
-            const nextOne = orderedCandidates
+            let sentSet = new Set(store.notifiedByGuild[guildId].map(Number));
+            let nextOne = orderedCandidates
                 .filter(g => !sentSet.has(Number(g.universeId)))
                 .slice(0, MAX_POST_PER_TICK);
+
+            if (!nextOne.length && orderedCandidates.length > 0) {
+                sentSet = new Set();
+                nextOne = orderedCandidates.slice(0, MAX_POST_PER_TICK);
+            }
 
             if (!nextOne.length) continue;
 
@@ -420,6 +577,26 @@ async function checkAndPostRobloxNews(client, { initialSilentSeed = false } = {}
     }
 }
 
+async function postOneNow(client, guildId) {
+    const store = loadNewsData();
+    const channelId = store.guildChannels[guildId];
+    if (!channelId) return '❌ Chưa đặt kênh Roblox News cho server này.';
+
+    const candidateSet = new Set();
+    await fetchFromExploreApi(candidateSet);
+    await fetchFromOmniSearch(candidateSet);
+    const ids = Array.from(candidateSet).slice(0, 80);
+    const details = await fetchGamesMetadata(ids);
+    const picked = details.find(g => g.playing >= MIN_PLAYERS) || details[0];
+    if (!picked) return '⚠️ Không lấy được game nào từ API Roblox.';
+
+    const ch = await client.channels.fetch(channelId).catch(() => null);
+    if (!ch || !ch.isTextBased()) return '❌ Không tìm thấy kênh hoặc bot thiếu quyền gửi tin.';
+
+    await ch.send({ embeds: [buildGameNewsEmbed(picked)] });
+    return `✅ Đã gửi test game **${picked.name}** vào <#${channelId}>.`;
+}
+
 function startRobloxNews(client) {
     if (pollTimer) clearInterval(pollTimer);
     setTimeout(() => checkAndPostRobloxNews(client, { initialSilentSeed: true }), 6000);
@@ -428,8 +605,11 @@ function startRobloxNews(client) {
 }
 
 module.exports = {
+    POPULAR_TYPE_CONFIG,
     setNewsChannel,
     getNewsChannel,
     checkAndPostRobloxNews,
+    postOneNow,
+    getPopularRobloxGamesByType,
     startRobloxNews
 };
