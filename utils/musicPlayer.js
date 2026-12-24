@@ -22,11 +22,16 @@ const PCM_BYTES_PER_SECOND = 48000 * 2 * 2; // 192,000 bytes/s (s16le 48kHz ster
 const MIN_FULL_SECONDS = 35;
 const MIN_FULL_BYTES = PCM_BYTES_PER_SECOND * MIN_FULL_SECONDS;
 
+const DEFAULT_247_PLAYLIST_URL = 'https://open.spotify.com/playlist/4NxYM4RyDCxL5wagqF7W9y';
+const PLAYLIST_SYNC_INTERVAL_MS = 5 * 60 * 1000; // Kiểm tra bài mới mỗi 5 phút
+const SONG247_STATE_FILE = path.join(__dirname, '..', 'data', 'song247_state.json');
+
 const LINUX_YTDLP_PATH = '/tmp/yt-dlp';
 const LINUX_YTDLP_URL =
     'https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp_linux';
 
 const guildQueues = new Map();
+const playlist247Watchers = new Map();
 let downloadingYtDlpPromise = null;
 let voiceGuardAttached = false;
 let spotifyAnonTokenCache = {
@@ -44,6 +49,21 @@ function bumpStateGeneration(state) {
     return state._generation;
 }
 
+function normalizeTrackKey(title) {
+    return String(title || '')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function stopPlaylist247Sync(guildId) {
+    const watcher = playlist247Watchers.get(guildId);
+    if (watcher?.timer) {
+        clearInterval(watcher.timer);
+    }
+    playlist247Watchers.delete(guildId);
+}
+
 function resolveYtDlpBinary() {
     if (process.platform === 'win32') {
         const localExe = path.join(__dirname, '..', 'yt-dlp.exe');
@@ -58,6 +78,39 @@ function resolveYtDlpBinary() {
     }
 
     return 'yt-dlp';
+}
+
+function loadSong247State() {
+    try {
+        if (!fs.existsSync(SONG247_STATE_FILE)) return {};
+        const raw = fs.readFileSync(SONG247_STATE_FILE, 'utf8').trim();
+        return raw ? JSON.parse(raw) : {};
+    } catch {
+        return {};
+    }
+}
+
+function saveSong247State(data) {
+    const dir = path.dirname(SONG247_STATE_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${SONG247_STATE_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tmp, SONG247_STATE_FILE);
+}
+
+function setPersistedSong247(guildId, entryOrNull) {
+    const store = loadSong247State();
+    if (!entryOrNull) {
+        delete store[guildId];
+    } else {
+        store[guildId] = { ...entryOrNull, updatedAt: Date.now() };
+    }
+    saveSong247State(store);
+}
+
+function isSong247Persisted(guildId) {
+    const store = loadSong247State();
+    return Boolean(store[guildId]?.enabled);
 }
 
 async function ensureYtDlpReady() {
@@ -973,13 +1026,18 @@ async function setStay247(interaction, enabled, targetChannel = null) {
 
     let state = guildQueues.get(guild.id);
 
+    if (mode === 'off') {
+        const msg = await setStay247(interaction, false);
+        return interaction.editReply(msg);
+    }
+
     if (!enabled) {
+        stopPlaylist247Sync(guild.id);
         if (!state) {
             return 'ℹ️ Bot hiện không ở trong voice channel nào.';
         }
-        state.stay247 = false;
-        state.homeChannelId = null;
-        return '⏹️ Đã **tắt** chế độ treo voice 24/24. Bạn có thể dùng `/stop` để bot rời voice.';
+        stopAndLeave(guild.id, { force: true });
+        return '⏹️ Đã **tắt** `/song247` và rời voice. Giờ bạn có thể dùng `/play` ở voice của mình.';
     }
 
     const voiceChannel =
@@ -1161,6 +1219,13 @@ async function ensureGuildMusicState(interaction) {
 
     let state = guildQueues.get(interaction.guildId);
 
+    if (state?.stay247) {
+        const homeText = state.homeChannelId ? `<#${state.homeChannelId}>` : 'voice 24/7 hiện tại';
+        return {
+            error: `🔒 Bot đang chạy **/song247** tại ${homeText}. Hãy dùng **/song247 off** trước rồi mới phát nhạc ở voice khác.`
+        };
+    }
+
     const targetVoiceChannel =
         (state?.stay247 && state?.homeChannelId
             ? interaction.guild.channels.cache.get(state.homeChannelId) ||
@@ -1312,6 +1377,118 @@ async function enqueueManyAndPlay(interaction, tracks, playlistTitle = 'Spotify 
     return `📑 Đã thêm **${enrichedTracks.length} bài** từ **${playlistTitle}** vào cuối hàng đợi tại <#${state.homeChannelId}> (tổng chờ: **${state.queue.length}** bài, bởi <@${interaction.user.id}>)`;
 }
 
+async function syncPlaylist247Once(guildId, playlistUrl = DEFAULT_247_PLAYLIST_URL) {
+    const watcher = playlist247Watchers.get(guildId);
+    const state = guildQueues.get(guildId);
+    if (!watcher || !state || !state.stay247) {
+        stopPlaylist247Sync(guildId);
+        return { addedCount: 0, total: 0 };
+    }
+
+    const collection = await resolveSpotifyCollection(playlistUrl);
+    if (!collection || !Array.isArray(collection.tracks) || collection.tracks.length === 0) {
+        return { addedCount: 0, total: 0 };
+    }
+
+    const newlyAdded = [];
+    for (const track of collection.tracks) {
+        const key = normalizeTrackKey(track.title);
+        if (!key || watcher.knownTitles.has(key)) continue;
+
+        watcher.knownTitles.add(key);
+        newlyAdded.push({
+            ...track,
+            requesterId: state.controllerUserId,
+            requesterTag: 'Spotify 24/7 Sync'
+        });
+    }
+
+    if (newlyAdded.length > 0) {
+        const wasIdle = !state.current && state.queue.length === 0;
+        state.queue.push(...newlyAdded);
+
+        if (state.textChannel && state.textChannel.isTextBased()) {
+            const previewNames = newlyAdded.slice(0, 5).map(t => `• **${t.title}**`).join('\n');
+            const moreText = newlyAdded.length > 5 ? `\n...và **${newlyAdded.length - 5}** bài khác.` : '';
+            state.textChannel
+                .send(`🆕 Phát hiện **${newlyAdded.length} bài mới** trong playlist **${collection.title}**, đã tự thêm vào hàng đợi:\n${previewNames}${moreText}`)
+                .catch(() => {});
+        }
+
+        if (wasIdle) {
+            await playNext(guildId, { forceAdvance: true }).catch(() => {});
+        }
+    }
+
+    return {
+        addedCount: newlyAdded.length,
+        total: collection.tracks.length,
+        title: collection.title
+    };
+}
+
+async function startSong247(interaction, playlistUrl = DEFAULT_247_PLAYLIST_URL) {
+    const guildId = interaction.guildId;
+    if (!guildId) {
+        return '⚠️ Lệnh này chỉ dùng được bên trong server.';
+    }
+
+    const stayMsg = await setStay247(interaction, true);
+    const state = guildQueues.get(guildId);
+    if (!state || !state.stay247) {
+        return stayMsg;
+    }
+
+    state.loopMode = 'all';
+    stopPlaylist247Sync(guildId);
+
+    const collection = await resolveSpotifyCollection(playlistUrl);
+    if (!collection || !Array.isArray(collection.tracks) || collection.tracks.length === 0) {
+        return `${stayMsg}\n⚠️ Không đọc được bài hát nào từ playlist Spotify (kiểm tra playlist có đang để **Public** không).`;
+    }
+
+    const knownTitles = new Set();
+    const initialTracks = [];
+    for (const track of collection.tracks) {
+        const key = normalizeTrackKey(track.title);
+        if (!key || knownTitles.has(key)) continue;
+        knownTitles.add(key);
+        initialTracks.push({
+            ...track,
+            requesterId: interaction.user.id,
+            requesterTag: 'Spotify 24/7'
+        });
+    }
+
+    bumpStateGeneration(state);
+    state.queue.splice(0, state.queue.length, ...initialTracks);
+    state.current = null;
+    if (state._cleanup) {
+        state._cleanup();
+        state._cleanup = null;
+    }
+
+    const timer = setInterval(() => {
+        syncPlaylist247Once(guildId, playlistUrl).catch(err => {
+            console.error('[Song247 Sync] Lỗi:', err.message || err);
+        });
+    }, PLAYLIST_SYNC_INTERVAL_MS);
+
+    playlist247Watchers.set(guildId, {
+        timer,
+        url: playlistUrl,
+        knownTitles
+    });
+
+    await playNext(guildId, { forceAdvance: true }).catch(() => {});
+
+    return (
+        `${stayMsg}\n` +
+        `🔁 Đã bật **Loop All** và phát **${initialTracks.length} bài** từ playlist **${collection.title}**.\n` +
+        `🔄 Bot sẽ tự động kiểm tra bài mới mỗi **5 phút** và cập nhật vào hàng đợi.`
+    );
+}
+
 function handleSkipCommand(guildId, userId) {
     const state = guildQueues.get(guildId);
     if (!state || !state.current) {
@@ -1388,6 +1565,7 @@ function stopAndLeave(guildId, { force = false } = {}) {
         return true;
     }
 
+    stopPlaylist247Sync(guildId);
     bumpStateGeneration(state);
     state._manualStopping = true;
     state.stay247 = false;
@@ -1408,6 +1586,7 @@ function stopAndLeave(guildId, { force = false } = {}) {
 }
 
 module.exports = {
+    DEFAULT_247_PLAYLIST_URL,
     getGuildQueue,
     parseSpotifyUrl,
     resolveSpotifyTrackTitle,
@@ -1420,6 +1599,9 @@ module.exports = {
     removeQueueItemAt,
     enqueueAndPlay,
     enqueueManyAndPlay,
+    syncPlaylist247Once,
+    startSong247,
+    stopPlaylist247Sync,
     handleSkipCommand,
     handleStopCommand,
     stopAndLeave
