@@ -1140,82 +1140,161 @@ function removeQueueItemAt(guildId, index) {
     return removed || null;
 }
 
+
+function startPlaylist247Watcher(guildId, playlistUrl, knownTitles = new Set()) {
+    stopPlaylist247Sync(guildId);
+    const timer = setInterval(() => {
+        syncPlaylist247Once(guildId, playlistUrl).catch(err => {
+            console.error('[Song247 Sync] Lỗi:', err.message || err);
+        });
+    }, PLAYLIST_SYNC_INTERVAL_MS);
+
+    playlist247Watchers.set(guildId, { timer, url: playlistUrl, knownTitles });
+}
+
+async function restoreSong247OnBoot(client) {
+    if (!client) return;
+    attachVoiceMoveGuard(client);
+
+    const store = loadSong247State();
+    for (const [guildId, cfg] of Object.entries(store)) {
+        if (!cfg?.enabled || !cfg?.channelId) continue;
+
+        const guild = client.guilds.cache.get(guildId) || (await client.guilds.fetch(guildId).catch(() => null));
+        if (!guild) continue;
+
+        const textChannel = cfg.textChannelId
+            ? await client.channels.fetch(cfg.textChannelId).catch(() => null)
+            : null;
+
+        const player = createAudioPlayer();
+        const state = {
+            guildId,
+            client,
+            connection: null,
+            player,
+            queue: [],
+            current: null,
+            loopMode: 'all',
+            skipVotes: new Set(),
+            stopVotes: new Set(),
+            textChannel: textChannel?.isTextBased() ? textChannel : null,
+            controllerUserId: cfg.controllerUserId || null,
+            homeChannelId: cfg.channelId,
+            stay247: true,
+            _generation: 0,
+            _manualStopping: false,
+            _notifiedMissingVoice: false,
+            _advancing: false,
+            _cleanup: null
+        };
+
+        player.on(AudioPlayerStatus.Idle, () => playNext(guildId, { forceAdvance: false }).catch(() => {}));
+        player.on('error', err => {
+            console.error('[Music] AudioPlayer error:', err.message || err);
+            playNext(guildId, { forceAdvance: true }).catch(() => {});
+        });
+
+        guildQueues.set(guildId, state);
+
+        const connRes = await connectToVoiceChannelSafe(guild, cfg.channelId, state);
+        if (connRes.error) continue;
+        state.connection = connRes.connection;
+
+        const playlistUrl = cfg.playlistUrl || DEFAULT_247_PLAYLIST_URL;
+        const collection = await resolveSpotifyCollection(playlistUrl).catch(() => null);
+        const knownTitles = new Set();
+
+        if (collection?.tracks?.length) {
+            for (const track of collection.tracks) {
+                const key = normalizeTrackKey(track.title);
+                if (!key || knownTitles.has(key)) continue;
+                knownTitles.add(key);
+                state.queue.push({
+                    ...track,
+                    requesterId: cfg.controllerUserId || client.user.id,
+                    requesterTag: 'Spotify 24/7 Restore'
+                });
+            }
+        }
+
+        startPlaylist247Watcher(guildId, playlistUrl, knownTitles);
+        if (state.queue.length > 0) {
+            await playNext(guildId, { forceAdvance: true }).catch(() => {});
+        }
+    }
+}
+
 async function playNext(guildId, { forceAdvance = false } = {}) {
     const state = guildQueues.get(guildId);
-    if (!state || state._manualStopping) return;
+    if (!state || state._manualStopping || state._advancing) return;
 
+    state._advancing = true;
     const gen = state._generation || 0;
 
-    if (state._cleanup) {
-        state._cleanup();
-        state._cleanup = null;
-    }
-
-    state.skipVotes.clear();
-
-    let nextTrack = null;
-
-    if (!forceAdvance && state.loopMode === 'single' && state.current) {
-        nextTrack = state.current;
-    } else {
-        if (state.loopMode === 'all' && state.current) {
-            state.queue.push(state.current);
-        }
-        nextTrack = state.queue.shift() || null;
-    }
-
-    if (state._generation !== gen) return;
-
-    if (!nextTrack) {
-        state.current = null;
-        if (state.textChannel && state.textChannel.isTextBased()) {
-            state.textChannel.send('✅ Đã phát hết danh sách nhạc trong hàng đợi.').catch(() => {});
-        }
-        return;
-    }
-
-    state.current = nextTrack;
-
     try {
+        if (state._cleanup) {
+            state._cleanup();
+            state._cleanup = null;
+        }
+
+        state.skipVotes.clear();
+
+        let nextTrack = null;
+        if (!forceAdvance && state.loopMode === 'single' && state.current) {
+            nextTrack = state.current;
+        } else {
+            if (state.loopMode === 'all' && state.current) {
+                state.queue.push(state.current);
+            }
+            nextTrack = state.queue.shift() || null;
+        }
+
+        if (state._generation !== gen) return;
+
+        if (!nextTrack) {
+            state.current = null;
+            if (state.textChannel && state.textChannel.isTextBased()) {
+                state.textChannel.send('✅ Đã phát hết danh sách nhạc trong hàng đợi.').catch(() => {});
+            }
+            return;
+        }
+
+        state.current = nextTrack;
+
         if (state.connection) {
             await entersState(state.connection, VoiceConnectionStatus.Ready, 15_000);
         }
-
         if (state._generation !== gen) return;
 
         const ytdlpBin = await ensureYtDlpReady();
         if (state._generation !== gen) return;
 
-        const { stream, cleanup } = createStreamFromQuery(
-            nextTrack.streamSource,
-            ytdlpBin,
-            nextTrack
-        );
-
+        const { stream, cleanup } = createStreamFromQuery(nextTrack.streamSource, ytdlpBin, nextTrack);
         if (state._generation !== gen) {
             cleanup();
             return;
         }
 
         state._cleanup = cleanup;
-
-        const resource = createAudioResource(stream, {
-            inputType: StreamType.Raw
-        });
-
+        const resource = createAudioResource(stream, { inputType: StreamType.Raw });
         state.player.play(resource);
+
+        stream.once('close', () => {
+            const cur = guildQueues.get(guildId);
+            if (!cur || cur._manualStopping || cur._generation !== gen) return;
+            if (cur.player.state.status !== AudioPlayerStatus.Playing) {
+                playNext(guildId, { forceAdvance: false }).catch(() => {});
+            }
+        });
 
         if (state.textChannel && state.textChannel.isTextBased()) {
             const loopBadge =
-                state.loopMode === 'single'
-                    ? ' • 🔂 Loop Single'
-                    : state.loopMode === 'all'
-                        ? ' • 🔁 Loop All'
-                        : '';
-
-            state.textChannel.send(
-                `🎶 Đang phát: **${nextTrack.title}** (${nextTrack.sourceLabel || 'Audio'}${loopBadge})`
-            ).catch(() => {});
+                state.loopMode === 'single' ? ' • 🔂 Loop Single'
+                    : state.loopMode === 'all' ? ' • 🔁 Loop All' : '';
+            state.textChannel
+                .send(`🎶 Đang phát: **${nextTrack.title}** (${nextTrack.sourceLabel || 'Audio'}${loopBadge})`)
+                .catch(() => {});
         }
     } catch (err) {
         if (state._generation !== gen) return;
@@ -1224,7 +1303,11 @@ async function playNext(guildId, { forceAdvance = false } = {}) {
             state._cleanup();
             state._cleanup = null;
         }
+        state._advancing = false;
         await playNext(guildId, { forceAdvance: true });
+        return;
+    } finally {
+        state._advancing = false;
     }
 }
 
