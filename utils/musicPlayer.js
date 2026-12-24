@@ -19,8 +19,9 @@ const execFileAsync = promisify(execFile);
 
 const VOTE_THRESHOLD = 2;
 const PCM_BYTES_PER_SECOND = 48000 * 2 * 2; // 192,000 bytes/s (s16le 48kHz stereo)
-const MIN_FULL_SECONDS = 35;
+const MIN_FULL_SECONDS = 35; // Giữ mức buffer nhẹ RAM để tránh OOM/Killed trên host nhỏ
 const MIN_FULL_BYTES = PCM_BYTES_PER_SECOND * MIN_FULL_SECONDS;
+const MIN_TRACK_DURATION_SECONDS = 120; // Ưu tiên bản full >= 2 phút
 
 const DEFAULT_247_PLAYLIST_URL = 'https://open.spotify.com/playlist/4NxYM4RyDCxL5wagqF7W9y';
 const PLAYLIST_SYNC_INTERVAL_MS = 5 * 60 * 1000; // Kiểm tra bài mới mỗi 5 phút
@@ -411,8 +412,10 @@ function runYtDlpToFfmpeg(ytdlpBin, target, extraArgs, outStream, onDone) {
         '-o', '-',
         '--no-playlist',
         '--no-warnings',
-        '--retries', '5',
-        '--fragment-retries', '5',
+        '--force-ipv4',
+        '--socket-timeout', '15',
+        '--retries', '10',
+        '--fragment-retries', '10',
         ...extraArgs,
         target
     ];
@@ -430,6 +433,8 @@ function runYtDlpToFfmpeg(ytdlpBin, target, extraArgs, outStream, onDone) {
 
     let ytdlpErr = '';
     let totalAudioBytes = 0;
+    let ytdlpExitCode = null;
+    let finished = false;
 
     ytdlp.stderr.on('data', chunk => {
         ytdlpErr += chunk.toString();
@@ -454,7 +459,6 @@ function runYtDlpToFfmpeg(ytdlpBin, target, extraArgs, outStream, onDone) {
     ytdlp.stdout.pipe(ffmpeg.stdin);
     ffmpeg.stdout.pipe(outStream, { end: false });
 
-    let finished = false;
     const finish = (ok, errText = '') => {
         if (finished) return;
         finished = true;
@@ -464,7 +468,7 @@ function runYtDlpToFfmpeg(ytdlpBin, target, extraArgs, outStream, onDone) {
 
         const approxSeconds = totalAudioBytes / PCM_BYTES_PER_SECOND;
         if (ok && approxSeconds > 0 && approxSeconds < MIN_FULL_SECONDS) {
-            console.warn(`[Music] Bản này chỉ dài ~${Math.round(approxSeconds)}s (nghi bản preview 30s), chuyển nguồn khác...`);
+            console.warn(`[Music] Bản này chỉ dài ~${Math.round(approxSeconds)}s (nghi bản preview), chuyển nguồn khác...`);
             onDone(false, 'PREVIEW_30S');
             return;
         }
@@ -473,14 +477,24 @@ function runYtDlpToFfmpeg(ytdlpBin, target, extraArgs, outStream, onDone) {
     };
 
     ytdlp.on('close', code => {
+        ytdlpExitCode = code;
         const trimmedErr = ytdlpErr.trim();
         if (code === 0) {
-            setTimeout(() => finish(true, trimmedErr), 300);
+            // Đóng stdin để ffmpeg xả hết audio còn lại trong buffer, tránh cắt cụt cuối bài
+            try { ffmpeg.stdin.end(); } catch {}
         } else {
             if (trimmedErr) {
                 console.error(`[Music][yt-dlp exit ${code}]`, trimmedErr);
             }
             finish(false, trimmedErr);
+        }
+    });
+
+    ffmpeg.on('close', ffCode => {
+        if (ytdlpExitCode === 0) {
+            finish(ffCode === 0 || totalAudioBytes > 0, ytdlpErr.trim());
+        } else {
+            finish(false, ytdlpErr.trim());
         }
     });
 
@@ -638,14 +652,14 @@ async function resolveYouTubeTitleForFallback(ytUrl) {
     }
 }
 
-async function listSoundCloudUrls(ytdlpBin, query, limit = 8) {
+async function listSoundCloudUrls(ytdlpBin, query, limit = 10) {
     try {
         const { stdout } = await execFileAsync(ytdlpBin, [
             `scsearch${limit}:${query}`,
             '--flat-playlist',
             '--print', '%(duration)s\t%(webpage_url)s',
             '--no-warnings'
-        ], { timeout: 20_000 });
+        ], { timeout: 25_000 });
 
         const parsed = stdout
             .split(/\r?\n/)
@@ -661,19 +675,24 @@ async function listSoundCloudUrls(ytdlpBin, query, limit = 8) {
             })
             .filter(item => /^https?:\/\//i.test(item.url));
 
-        const fullTracks = parsed.filter(item => item.duration === 0 || item.duration >= 75);
+        // Ưu tiên bản full (>= 120s), xếp dài nhất trước để tránh lấy bản cắt 2 phút
+        const fullTracks = parsed
+            .filter(item => item.duration >= MIN_TRACK_DURATION_SECONDS)
+            .sort((a, b) => b.duration - a.duration);
+
         if (fullTracks.length > 0) {
             return fullTracks.map(item => item.url);
         }
 
-        return parsed.map(item => item.url);
+        const fallbackTracks = parsed.filter(item => item.duration === 0 || item.duration >= 75);
+        return (fallbackTracks.length > 0 ? fallbackTracks : parsed).map(item => item.url);
     } catch (err) {
         console.error('[Music] Lỗi tìm kiếm SoundCloud:', err.message || err);
         return [];
     }
 }
 
-async function searchAudiusStreamUrls(query, limit = 3) {
+async function searchAudiusStreamUrls(query, limit = 4) {
     try {
         const hostRes = await fetch('https://api.audius.co', {
             headers: { 'User-Agent': 'Mozilla/5.0' }
@@ -693,7 +712,8 @@ async function searchAudiusStreamUrls(query, limit = 3) {
         const tracks = Array.isArray(searchData?.data) ? searchData.data : [];
 
         return tracks
-            .filter(t => t && t.id && t.is_streamable !== false && (!t.duration || t.duration >= 75))
+            .filter(t => t && t.id && t.is_streamable !== false && (!t.duration || t.duration >= MIN_TRACK_DURATION_SECONDS))
+            .sort((a, b) => (b.duration || 0) - (a.duration || 0))
             .slice(0, limit)
             .map(t => `${host}/v1/tracks/${encodeURIComponent(t.id)}/stream?app_name=LiearDiscordBot`);
     } catch (err) {
@@ -784,7 +804,7 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trac
             return;
         }
 
-        const scCandidates = await listSoundCloudUrls(ytdlpBin, searchQuery, 8);
+        const scCandidates = await listSoundCloudUrls(ytdlpBin, searchQuery, 10);
         for (const scUrl of scCandidates) {
             if (cancelSignal.cancelled || outStream.destroyed) return;
 
@@ -805,7 +825,7 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trac
 
         if (!cancelSignal.cancelled && !outStream.destroyed) {
             console.log(`[Music] SoundCloud không có bản full phù hợp, chuyển sang Audius: "${searchQuery}"`);
-            const audiusUrls = await searchAudiusStreamUrls(searchQuery, 3);
+            const audiusUrls = await searchAudiusStreamUrls(searchQuery, 4);
             for (const streamUrl of audiusUrls) {
                 if (cancelSignal.cancelled || outStream.destroyed) return;
 
@@ -1028,6 +1048,7 @@ async function setStay247(interaction, enabled, targetChannel = null) {
 
     if (!enabled) {
         stopPlaylist247Sync(guild.id);
+        setPersistedSong247(guild.id, null);
         if (!state) {
             return 'ℹ️ Bot hiện không ở trong voice channel nào.';
         }
@@ -1214,8 +1235,8 @@ async function ensureGuildMusicState(interaction) {
 
     let state = guildQueues.get(interaction.guildId);
 
-    if (state?.stay247) {
-        const homeText = state.homeChannelId ? `<#${state.homeChannelId}>` : 'voice 24/7 hiện tại';
+    if (state?.stay247 || isSong247Persisted(interaction.guildId)) {
+        const homeText = state?.homeChannelId ? `<#${state.homeChannelId}>` : 'voice 24/7 hiện tại';
         return {
             error: `🔒 Bot đang chạy **/song247** tại ${homeText}. Hãy dùng **/song247 off** trước rồi mới phát nhạc ở voice khác.`
         };
@@ -1434,6 +1455,14 @@ async function startSong247(interaction, playlistUrl = DEFAULT_247_PLAYLIST_URL)
         return stayMsg;
     }
 
+    setPersistedSong247(guildId, {
+        enabled: true,
+        channelId: state.homeChannelId,
+        playlistUrl,
+        controllerUserId: interaction.user.id,
+        textChannelId: interaction.channelId
+    });
+
     state.loopMode = 'all';
     stopPlaylist247Sync(guildId);
 
@@ -1561,6 +1590,7 @@ function stopAndLeave(guildId, { force = false } = {}) {
     }
 
     stopPlaylist247Sync(guildId);
+    setPersistedSong247(guildId, null);
     bumpStateGeneration(state);
     state._manualStopping = true;
     state.stay247 = false;
