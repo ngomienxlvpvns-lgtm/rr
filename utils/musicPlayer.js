@@ -104,7 +104,7 @@ function setPersistedSong247(guildId, entryOrNull) {
     if (!entryOrNull) {
         delete store[guildId];
     } else {
-        store[guildId] = { ...entryOrNull, updatedAt: Date.now() };
+        store[guildId] = { ...store[guildId], ...entryOrNull, updatedAt: Date.now() };
     }
     saveSong247State(store);
 }
@@ -236,6 +236,70 @@ async function resolveSpotifyTrackTitle(spotifyUrl) {
     return null;
 }
 
+function collectTracksFromEntity(entity) {
+    const out = [];
+    const seen = new Set();
+
+    const pushTrack = (title, artist = '') => {
+        const cleanTitle = String(title || '').trim();
+        const cleanArtist = String(artist || '').trim();
+        if (!cleanTitle) return;
+        const fullName = cleanArtist ? `${cleanTitle} - ${cleanArtist}` : cleanTitle;
+        const key = normalizeTrackKey(fullName);
+        if (!key || seen.has(key)) return;
+        seen.add(key);
+        out.push({
+            title: fullName,
+            streamSource: fullName,
+            sourceLabel: 'Spotify'
+        });
+    };
+
+    if (Array.isArray(entity?.trackList)) {
+        for (const item of entity.trackList) {
+            pushTrack(item?.title || item?.name, item?.subtitle || item?.artists);
+        }
+    }
+
+    const items = entity?.tracks?.items;
+    if (Array.isArray(items)) {
+        for (const item of items) {
+            const t = item?.track || item;
+            const artists = Array.isArray(t?.artists)
+                ? t.artists.map(a => a?.name).filter(Boolean).join(', ')
+                : '';
+            pushTrack(t?.name || t?.title, artists);
+        }
+    }
+
+    return out;
+}
+
+async function getSpotifyWebAccessToken() {
+    if (spotifyAnonTokenCache.token && Date.now() < spotifyAnonTokenCache.expiresAt - 30_000) {
+        return spotifyAnonTokenCache.token;
+    }
+
+    try {
+        const res = await fetch('https://open.spotify.com/get_access_token?reason=transport&productType=web_player', {
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+            }
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (data?.accessToken) {
+            spotifyAnonTokenCache = {
+                token: data.accessToken,
+                expiresAt: Number(data.accessTokenExpirationTimestampMs) || (Date.now() + 15 * 60 * 1000)
+            };
+            return data.accessToken;
+        }
+    } catch {}
+
+    return null;
+}
+
 async function resolveSpotifyCollection(spotifyUrl) {
     const parsed = parseSpotifyUrl(spotifyUrl);
     if (!parsed || (parsed.type !== 'playlist' && parsed.type !== 'album')) {
@@ -264,25 +328,39 @@ async function resolveSpotifyCollection(spotifyUrl) {
                     collectionTitle = String(entity.name || entity.title).trim();
                 }
 
-                const rawTracks = Array.isArray(entity?.trackList) ? entity.trackList : [];
-                tracks = rawTracks
-                    .map(item => {
-                        const title = String(item?.title || '').trim();
-                        const artist = String(item?.subtitle || '').trim();
-                        if (!title) return null;
-                        const fullName = artist ? `${title} - ${artist}` : title;
-                        return {
-                            title: fullName,
-                            streamSource: fullName,
-                            sourceLabel: 'Spotify'
-                        };
-                    })
-                    .filter(Boolean);
+                tracks = collectTracksFromEntity(entity);
             }
         }
     } catch {}
 
-    if (tracks.length === 0) {
+    // Nếu embed chỉ trả 0 hoặc 1 bài (dễ bị kẹt lặp 1 bài), thử lấy thêm từ Web API ẩn danh
+    if (tracks.length <= 1) {
+        try {
+            const token = await getSpotifyWebAccessToken();
+            if (token) {
+                const endpoint =
+                    parsed.type === 'playlist'
+                        ? `https://api.spotify.com/v1/playlists/${encodeURIComponent(parsed.id)}/tracks?limit=100`
+                        : `https://api.spotify.com/v1/albums/${encodeURIComponent(parsed.id)}/tracks?limit=50`;
+                const apiRes = await fetch(endpoint, {
+                    headers: {
+                        Authorization: `Bearer ${token}`,
+                        'User-Agent': 'Mozilla/5.0'
+                    }
+                });
+                if (apiRes.ok) {
+                    const apiJson = await apiRes.json();
+                    const apiTracks = collectTracksFromEntity({ tracks: apiJson });
+                    if (apiTracks.length > tracks.length) {
+                        tracks = apiTracks;
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    // Dự phòng cuối: bóc track IDs từ trang web đầy đủ
+    if (tracks.length <= 1) {
         try {
             const webUrl = `https://open.spotify.com/${parsed.type}/${parsed.id}${parsed.queryPart}`;
             const webRes = await fetch(webUrl, {
@@ -299,50 +377,34 @@ async function resolveSpotifyCollection(spotifyUrl) {
                     [...webHtml.matchAll(/open\.spotify\.com\/track\/([a-zA-Z0-9]+)/g)].map(m => m[1])
                 )];
 
+                const webTracks = [];
+                const seen = new Set();
                 for (const trackId of trackIds.slice(0, 50)) {
                     const resolvedName = await resolveSpotifyTrackTitle(`https://open.spotify.com/track/${trackId}`);
-                    if (resolvedName) {
-                        tracks.push({
+                    const key = normalizeTrackKey(resolvedName);
+                    if (resolvedName && key && !seen.has(key)) {
+                        seen.add(key);
+                        webTracks.push({
                             title: resolvedName,
                             streamSource: resolvedName,
                             sourceLabel: 'Spotify'
                         });
                     }
                 }
+                if (webTracks.length > tracks.length) {
+                    tracks = webTracks;
+                }
             }
         } catch {}
     }
+
+    console.log(`[Spotify] "${collectionTitle}" -> đọc được ${tracks.length} bài.`);
 
     return {
         type: parsed.type,
         title: collectionTitle,
         tracks
     };
-}
-
-async function getSpotifyWebAccessToken() {
-    if (spotifyAnonTokenCache.token && Date.now() < spotifyAnonTokenCache.expiresAt - 30_000) {
-        return spotifyAnonTokenCache.token;
-    }
-
-    try {
-        const res = await fetch('https://open.spotify.com/get_access_token?reason=transport&productType=web_player', {
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-            }
-        });
-        if (!res.ok) return null;
-        const data = await res.json();
-        if (data?.accessToken) {
-            spotifyAnonTokenCache = {
-                token: data.accessToken,
-                expiresAt: Number(data.accessTokenExpirationTimestampMs) || (Date.now() + 15 * 60 * 1000)
-            };
-            return data.accessToken;
-        }
-    } catch {}
-
-    return null;
 }
 
 async function searchSpotifyTrackByQuery(query) {
@@ -375,28 +437,6 @@ async function searchSpotifyTrackByQuery(query) {
                         title: fullTitle,
                         spotifyUrl: top.external_urls?.spotify || null,
                         durationMs: top.duration_ms || 0
-                    };
-                }
-            }
-        }
-    } catch {}
-
-    try {
-        const pageUrl = `https://open.spotify.com/search/${encodeURIComponent(cleanQuery)}`;
-        const res = await fetch(pageUrl, {
-            headers: { 'User-Agent': 'Mozilla/5.0' }
-        });
-        if (res.ok) {
-            const html = await res.text();
-            const match = html.match(/open\.spotify\.com\/track\/([a-zA-Z0-9]+)/);
-            if (match?.[1]) {
-                const trackUrl = `https://open.spotify.com/track/${match[1]}`;
-                const resolved = await resolveSpotifyTrackTitle(trackUrl);
-                if (resolved) {
-                    return {
-                        title: resolved,
-                        spotifyUrl: trackUrl,
-                        durationMs: 0
                     };
                 }
             }
@@ -480,7 +520,6 @@ function runYtDlpToFfmpeg(ytdlpBin, target, extraArgs, outStream, onDone) {
         ytdlpExitCode = code;
         const trimmedErr = ytdlpErr.trim();
         if (code === 0) {
-            // Đóng stdin để ffmpeg xả hết audio còn lại trong buffer, tránh cắt cụt cuối bài
             try { ffmpeg.stdin.end(); } catch {}
         } else {
             if (trimmedErr) {
@@ -566,10 +605,7 @@ function runDirectUrlToFfmpeg(directAudioUrl, outStream, onDone) {
         onDone(ok && totalAudioBytes > 0);
     };
 
-    ffmpeg.on('close', code => {
-        finish(code === 0);
-    });
-
+    ffmpeg.on('close', code => finish(code === 0));
     ffmpeg.on('error', err => {
         console.error('[Music] Lỗi ffmpeg direct:', err.message || err);
         finish(false);
@@ -619,13 +655,11 @@ function probeAndPipeAttempt(runnerFn, targetOutStream, cancelSignal) {
                 resolve({ ok: false, errText, stop: stopAttempt });
                 return;
             }
-
             if (unlocked) {
                 try { probeStream.unpipe(targetOutStream); } catch {}
                 resolve({ ok: true, errText, stop: stopAttempt });
                 return;
             }
-
             bufferedChunks.length = 0;
             try { probeStream.destroy(); } catch {}
             resolve({ ok: false, errText, stop: stopAttempt });
@@ -641,9 +675,7 @@ function probeAndPipeAttempt(runnerFn, targetOutStream, cancelSignal) {
 async function resolveYouTubeTitleForFallback(ytUrl) {
     try {
         const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(ytUrl)}&format=json`;
-        const res = await fetch(oembedUrl, {
-            headers: { 'User-Agent': 'Mozilla/5.0' }
-        });
+        const res = await fetch(oembedUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } });
         if (!res.ok) return null;
         const data = await res.json();
         return data?.title ? String(data.title).trim() : null;
@@ -668,21 +700,15 @@ async function listSoundCloudUrls(ytdlpBin, query, limit = 10) {
             .map(line => {
                 const [durStr, url] = line.split('\t');
                 const duration = Number(durStr);
-                return {
-                    duration: Number.isFinite(duration) ? duration : 0,
-                    url: (url || '').trim()
-                };
+                return { duration: Number.isFinite(duration) ? duration : 0, url: (url || '').trim() };
             })
             .filter(item => /^https?:\/\//i.test(item.url));
 
-        // Ưu tiên bản full (>= 120s), xếp dài nhất trước để tránh lấy bản cắt 2 phút
         const fullTracks = parsed
             .filter(item => item.duration >= MIN_TRACK_DURATION_SECONDS)
             .sort((a, b) => b.duration - a.duration);
 
-        if (fullTracks.length > 0) {
-            return fullTracks.map(item => item.url);
-        }
+        if (fullTracks.length > 0) return fullTracks.map(item => item.url);
 
         const fallbackTracks = parsed.filter(item => item.duration === 0 || item.duration >= 75);
         return (fallbackTracks.length > 0 ? fallbackTracks : parsed).map(item => item.url);
@@ -694,19 +720,17 @@ async function listSoundCloudUrls(ytdlpBin, query, limit = 10) {
 
 async function searchAudiusStreamUrls(query, limit = 4) {
     try {
-        const hostRes = await fetch('https://api.audius.co', {
-            headers: { 'User-Agent': 'Mozilla/5.0' }
-        });
+        const hostRes = await fetch('https://api.audius.co', { headers: { 'User-Agent': 'Mozilla/5.0' } });
         if (!hostRes.ok) return [];
         const hostData = await hostRes.json();
         const hosts = Array.isArray(hostData?.data) ? hostData.data : [];
-        if (hosts.length === 0) return [];
+        if (!hosts.length) return [];
 
         const host = hosts[Math.floor(Math.random() * Math.min(hosts.length, 5))];
-        const searchUrl = `${host}/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=LiearDiscordBot`;
-        const searchRes = await fetch(searchUrl, {
-            headers: { 'User-Agent': 'Mozilla/5.0' }
-        });
+        const searchRes = await fetch(
+            `${host}/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=LiearDiscordBot`,
+            { headers: { 'User-Agent': 'Mozilla/5.0' } }
+        );
         if (!searchRes.ok) return [];
         const searchData = await searchRes.json();
         const tracks = Array.isArray(searchData?.data) ? searchData.data : [];
@@ -728,16 +752,11 @@ async function searchArchiveOrgUrls(query, limit = 3) {
         const url =
             `https://archive.org/advancedsearch.php?q=${encodeURIComponent(q)}` +
             `&fl[]=identifier&rows=${limit}&page=1&output=json`;
-
-        const res = await fetch(url, {
-            headers: { 'User-Agent': 'Mozilla/5.0' }
-        });
+        const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
         if (!res.ok) return [];
         const data = await res.json();
         const docs = Array.isArray(data?.response?.docs) ? data.response.docs : [];
-        return docs
-            .filter(d => d && d.identifier)
-            .map(d => `https://archive.org/details/${encodeURIComponent(d.identifier)}`);
+        return docs.filter(d => d?.identifier).map(d => `https://archive.org/details/${encodeURIComponent(d.identifier)}`);
     } catch (err) {
         console.error('[Music] Lỗi tìm kiếm Archive.org:', err.message || err);
         return [];
@@ -767,33 +786,20 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trac
         let searchQuery = '';
 
         if (spotifyParsed && spotifyParsed.type === 'track') {
-            const titleFromMeta =
-                trackMeta?.title && !/^https?:\/\//i.test(trackMeta.title)
-                    ? trackMeta.title
-                    : null;
+            const titleFromMeta = trackMeta?.title && !/^https?:\/\//i.test(trackMeta.title) ? trackMeta.title : null;
             const resolvedSpotify = titleFromMeta || (await resolveSpotifyTrackTitle(extractedUrl));
             searchQuery = sanitizeMusicQuery(resolvedSpotify || cleanedInput, { simplifyTitle: true });
-            console.log(`[Music] Dò link Spotify track sang từ khóa đa nguồn: "${searchQuery}"`);
         } else if (isYouTubeUrl) {
-            const titleFromMeta =
-                trackMeta?.title && !/^https?:\/\//i.test(trackMeta.title)
-                    ? trackMeta.title
-                    : null;
+            const titleFromMeta = trackMeta?.title && !/^https?:\/\//i.test(trackMeta.title) ? trackMeta.title : null;
             const titleFromOembed = titleFromMeta || (await resolveYouTubeTitleForFallback(extractedUrl));
             searchQuery = sanitizeMusicQuery(titleFromOembed || cleanedInput, { simplifyTitle: true });
-            console.log(`[Music] Chuyển link YouTube sang tìm đa nguồn: "${searchQuery}"`);
         } else if (extractedUrl && !spotifyParsed) {
-            const directRes = await probeAndPipeAttempt(
+            await probeAndPipeAttempt(
                 (probeOut, done) => runYtDlpToFfmpeg(ytdlpBin, extractedUrl, [], probeOut, done),
                 outStream,
                 cancelSignal
             );
-            if (!outStream.destroyed) {
-                if (!directRes.ok && !cancelSignal.cancelled) {
-                    console.warn('[Music] Direct URL không đủ thời lượng/lỗi stream.');
-                }
-                outStream.end();
-            }
+            if (!outStream.destroyed) outStream.end();
             return;
         } else {
             searchQuery = sanitizeMusicQuery(cleanedInput, { simplifyTitle: true }) || cleanedInput;
@@ -807,34 +813,26 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trac
         const scCandidates = await listSoundCloudUrls(ytdlpBin, searchQuery, 10);
         for (const scUrl of scCandidates) {
             if (cancelSignal.cancelled || outStream.destroyed) return;
-
             const res = await probeAndPipeAttempt(
                 (probeOut, done) => runYtDlpToFfmpeg(ytdlpBin, scUrl, [], probeOut, done),
                 outStream,
                 cancelSignal
             );
-
             if (res.ok) {
                 if (!outStream.destroyed) outStream.end();
                 return;
             }
-            if (res.errText && /DRM protected/i.test(res.errText)) {
-                console.warn(`[Music] SoundCloud dính DRM, thử bản tiếp theo: ${scUrl}`);
-            }
         }
 
         if (!cancelSignal.cancelled && !outStream.destroyed) {
-            console.log(`[Music] SoundCloud không có bản full phù hợp, chuyển sang Audius: "${searchQuery}"`);
             const audiusUrls = await searchAudiusStreamUrls(searchQuery, 4);
             for (const streamUrl of audiusUrls) {
                 if (cancelSignal.cancelled || outStream.destroyed) return;
-
                 const res = await probeAndPipeAttempt(
                     (probeOut, done) => runDirectUrlToFfmpeg(streamUrl, probeOut, done),
                     outStream,
                     cancelSignal
                 );
-
                 if (res.ok) {
                     if (!outStream.destroyed) outStream.end();
                     return;
@@ -843,17 +841,14 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trac
         }
 
         if (!cancelSignal.cancelled && !outStream.destroyed) {
-            console.log(`[Music] Audius không có bản full phù hợp, chuyển sang Archive.org: "${searchQuery}"`);
             const archiveUrls = await searchArchiveOrgUrls(searchQuery, 3);
             for (const arcUrl of archiveUrls) {
                 if (cancelSignal.cancelled || outStream.destroyed) return;
-
                 const res = await probeAndPipeAttempt(
                     (probeOut, done) => runYtDlpToFfmpeg(ytdlpBin, arcUrl, [], probeOut, done),
                     outStream,
                     cancelSignal
                 );
-
                 if (res.ok) {
                     if (!outStream.destroyed) outStream.end();
                     return;
@@ -862,7 +857,6 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trac
         }
 
         if (!cancelSignal.cancelled && !outStream.destroyed && !isYouTubeUrl) {
-            console.log(`[Music] Thử nguồn dự phòng cuối (YouTube): "${searchQuery}"`);
             await probeAndPipeAttempt(
                 (probeOut, done) =>
                     runYtDlpToFfmpeg(
@@ -877,63 +871,43 @@ function createStreamFromQuery(queryOrUrl, ytdlpBin = resolveYtDlpBinary(), trac
             );
         }
 
-        if (!outStream.destroyed) {
-            outStream.end();
-        }
+        if (!outStream.destroyed) outStream.end();
     })().catch(err => {
         console.error('[Music] Lỗi tạo stream:', err.message || err);
         if (!outStream.destroyed) outStream.end();
     });
 
-    return {
-        stream: outStream,
-        cleanup
-    };
+    return { stream: outStream, cleanup };
 }
 
 async function notifyControllerMissingVoiceOrRole(state, reasonText) {
     if (!state || state._notifiedMissingVoice) return;
     state._notifiedMissingVoice = true;
-
     const pingUser = state.controllerUserId ? `<@${state.controllerUserId}>` : 'người điều khiển';
     if (state.textChannel && state.textChannel.isTextBased()) {
-        await state.textChannel
-            .send(`🚨 ${pingUser} **Không thể duy trì/vào voice channel!** ${reasonText}`)
-            .catch(() => {});
+        await state.textChannel.send(`🚨 ${pingUser} **Không thể duy trì/vào voice channel!** ${reasonText}`).catch(() => {});
     }
 }
 
 function resetMissingVoiceAlert(state) {
-    if (state) {
-        state._notifiedMissingVoice = false;
-    }
+    if (state) state._notifiedMissingVoice = false;
 }
 
 async function connectToVoiceChannelSafe(guild, channelId, state) {
     const channel = guild.channels.cache.get(channelId) || (await guild.channels.fetch(channelId).catch(() => null));
     if (!channel || !channel.isVoiceBased()) {
-        await notifyControllerMissingVoiceOrRole(
-            state,
-            'Không tìm thấy voice channel gốc (có thể kênh đã bị xóa).'
-        );
+        await notifyControllerMissingVoiceOrRole(state, 'Không tìm thấy voice channel gốc (có thể kênh đã bị xóa).');
         return { error: '❌ Không tìm thấy voice channel (kênh có thể đã bị xóa)!' };
     }
 
     const me = guild.members.me || (await guild.members.fetchMe().catch(() => null));
     if (!me) {
-        await notifyControllerMissingVoiceOrRole(
-            state,
-            'Không thể kiểm tra trạng thái/role của bot trong server.'
-        );
         return { error: '❌ Không thể kiểm tra thông tin bot trong server!' };
     }
 
     const perms = channel.permissionsFor(me);
     if (!perms || !perms.has(PermissionsBitField.Flags.Connect) || !perms.has(PermissionsBitField.Flags.Speak)) {
-        await notifyControllerMissingVoiceOrRole(
-            state,
-            `Bot thiếu quyền/role để kết nối hoặc phát nhạc trong <#${channel.id}> (có thể role của bot đã bị xóa hoặc thu hồi quyền).`
-        );
+        await notifyControllerMissingVoiceOrRole(state, `Bot thiếu quyền/role vào hoặc phát nhạc trong <#${channel.id}>.`);
         return { error: `❌ Bot không có quyền/role vào hoặc phát nhạc trong <#${channel.id}>!` };
     }
 
@@ -960,7 +934,7 @@ async function connectToVoiceChannelSafe(guild, channelId, state) {
         } catch {
             if (currentState.stay247 && currentState.homeChannelId) {
                 await restoreHomeVoiceChannel(guild, currentState).catch(() => {});
-            } else if (!currentState.stay247) {
+            } else {
                 stopAndLeave(guild.id, { force: true });
             }
         }
@@ -971,33 +945,7 @@ async function connectToVoiceChannelSafe(guild, channelId, state) {
 
 async function restoreHomeVoiceChannel(guild, state) {
     if (!state || !state.homeChannelId || state._manualStopping) return;
-
-    const channel =
-        guild.channels.cache.get(state.homeChannelId) ||
-        (await guild.channels.fetch(state.homeChannelId).catch(() => null));
-
-    if (!channel || !channel.isVoiceBased()) {
-        await notifyControllerMissingVoiceOrRole(
-            state,
-            `Không tìm thấy voice channel gốc (<#${state.homeChannelId}> có thể đã bị xóa).`
-        );
-        return;
-    }
-
-    const me = guild.members.me || (await guild.members.fetchMe().catch(() => null));
-    const perms = me ? channel.permissionsFor(me) : null;
-
-    if (!perms || !perms.has(PermissionsBitField.Flags.Connect)) {
-        await notifyControllerMissingVoiceOrRole(
-            state,
-            `Bot bị mất quyền/role vào lại voice channel gốc <#${channel.id}>.`
-        );
-        return;
-    }
-
-    resetMissingVoiceAlert(state);
-
-    const res = await connectToVoiceChannelSafe(guild, channel.id, state);
+    const res = await connectToVoiceChannelSafe(guild, state.homeChannelId, state);
     if (!res.error && res.connection) {
         state.connection = res.connection;
     }
@@ -1010,7 +958,6 @@ function attachVoiceMoveGuard(client) {
     client.on('voiceStateUpdate', async (oldState, newState) => {
         const guild = newState.guild || oldState.guild;
         if (!guild) return;
-
         const botId = client.user?.id;
         if (!botId || newState.id !== botId) return;
 
@@ -1020,15 +967,9 @@ function attachVoiceMoveGuard(client) {
         const targetChannelId = state.stay247 && state.homeChannelId
             ? state.homeChannelId
             : state.connection?.joinConfig?.channelId;
-
         if (!targetChannelId) return;
 
-        if (newState.channelId && newState.channelId !== targetChannelId) {
-            await restoreHomeVoiceChannel(guild, state).catch(() => {});
-            return;
-        }
-
-        if (!newState.channelId && state.stay247) {
+        if (newState.channelId !== targetChannelId && (newState.channelId || state.stay247)) {
             await restoreHomeVoiceChannel(guild, state).catch(() => {});
         }
     });
@@ -1036,22 +977,15 @@ function attachVoiceMoveGuard(client) {
 
 async function setStay247(interaction, enabled, targetChannel = null) {
     const guild = interaction.guild;
-    if (!guild) {
-        return '⚠️ Lệnh này chỉ dùng được bên trong server.';
-    }
-
-    if (interaction.client) {
-        attachVoiceMoveGuard(interaction.client);
-    }
+    if (!guild) return '⚠️ Lệnh này chỉ dùng được bên trong server.';
+    if (interaction.client) attachVoiceMoveGuard(interaction.client);
 
     let state = guildQueues.get(guild.id);
 
     if (!enabled) {
         stopPlaylist247Sync(guild.id);
         setPersistedSong247(guild.id, null);
-        if (!state) {
-            return 'ℹ️ Bot hiện không ở trong voice channel nào.';
-        }
+        if (!state) return 'ℹ️ Bot hiện không ở trong voice channel nào.';
         stopAndLeave(guild.id, { force: true });
         return '⏹️ Đã **tắt** `/song247` và rời voice. Giờ bạn có thể dùng `/play` ở voice của mình.';
     }
@@ -1062,10 +996,6 @@ async function setStay247(interaction, enabled, targetChannel = null) {
         (state?.homeChannelId ? guild.channels.cache.get(state.homeChannelId) : null);
 
     if (!voiceChannel || !voiceChannel.isVoiceBased()) {
-        await notifyControllerMissingVoiceOrRole(
-            state || { controllerUserId: interaction.user.id, textChannel: interaction.channel },
-            'Không tìm thấy voice channel để treo 24/24.'
-        );
         return '⚠️ Bạn cần vào một **Voice Channel** (hoặc chọn voice channel) trước khi bật treo 24/24!';
     }
 
@@ -1088,18 +1018,15 @@ async function setStay247(interaction, enabled, targetChannel = null) {
             _generation: 0,
             _manualStopping: false,
             _notifiedMissingVoice: false,
+            _advancing: false,
             _cleanup: null
         };
 
-        player.on(AudioPlayerStatus.Idle, () => {
-            playNext(guild.id, { forceAdvance: false }).catch(() => {});
-        });
-
+        player.on(AudioPlayerStatus.Idle, () => playNext(guild.id, { forceAdvance: false }).catch(() => {}));
         player.on('error', err => {
             console.error('[Music] AudioPlayer error:', err.message || err);
             playNext(guild.id, { forceAdvance: true }).catch(() => {});
         });
-
         guildQueues.set(guild.id, state);
     } else {
         state.client = interaction.client || state.client;
@@ -1111,18 +1038,15 @@ async function setStay247(interaction, enabled, targetChannel = null) {
     }
 
     const connRes = await connectToVoiceChannelSafe(guild, voiceChannel.id, state);
-    if (connRes.error) {
-        return connRes.error;
-    }
-
+    if (connRes.error) return connRes.error;
     state.connection = connRes.connection;
-    return `🌙 Đã bật **treo voice 24/24** tại <#${voiceChannel.id}> (điều khiển bởi <@${interaction.user.id}>). Nếu ai kéo bot sang voice khác, bot sẽ tự quay lại <#${voiceChannel.id}>.`;
+
+    return `🌙 Đã bật **treo voice 24/24** tại <#${voiceChannel.id}> (điều khiển bởi <@${interaction.user.id}>).`;
 }
 
 function setLoopMode(guildId, mode) {
     const state = guildQueues.get(guildId);
-    if (!state) return null;
-    if (!['off', 'single', 'all'].includes(mode)) return null;
+    if (!state || !['off', 'single', 'all'].includes(mode)) return null;
     state.loopMode = mode;
     return state.loopMode;
 }
@@ -1134,12 +1058,10 @@ function getLoopMode(guildId) {
 
 function removeQueueItemAt(guildId, index) {
     const state = guildQueues.get(guildId);
-    if (!state || !Array.isArray(state.queue)) return null;
-    if (index < 0 || index >= state.queue.length) return null;
+    if (!state || !Array.isArray(state.queue) || index < 0 || index >= state.queue.length) return null;
     const [removed] = state.queue.splice(index, 1);
     return removed || null;
 }
-
 
 function startPlaylist247Watcher(guildId, playlistUrl, knownTitles = new Set()) {
     stopPlaylist247Sync(guildId);
@@ -1217,6 +1139,7 @@ async function restoreSong247OnBoot(client) {
                 });
             }
         }
+        state.loopMode = state.queue.length > 1 ? 'all' : 'off';
 
         startPlaylist247Watcher(guildId, playlistUrl, knownTitles);
         if (state.queue.length > 0) {
@@ -1305,16 +1228,13 @@ async function playNext(guildId, { forceAdvance = false } = {}) {
         }
         state._advancing = false;
         await playNext(guildId, { forceAdvance: true });
-        return;
     } finally {
         state._advancing = false;
     }
 }
 
 async function ensureGuildMusicState(interaction) {
-    if (interaction.client) {
-        attachVoiceMoveGuard(interaction.client);
-    }
+    if (interaction.client) attachVoiceMoveGuard(interaction.client);
 
     let state = guildQueues.get(interaction.guildId);
 
@@ -1325,23 +1245,13 @@ async function ensureGuildMusicState(interaction) {
         };
     }
 
-    const targetVoiceChannel =
-        (state?.stay247 && state?.homeChannelId
-            ? interaction.guild.channels.cache.get(state.homeChannelId) ||
-              (await interaction.guild.channels.fetch(state.homeChannelId).catch(() => null))
-            : null) || interaction.member?.voice?.channel;
-
+    const targetVoiceChannel = interaction.member?.voice?.channel;
     if (!targetVoiceChannel || !targetVoiceChannel.isVoiceBased()) {
-        await notifyControllerMissingVoiceOrRole(
-            state || { controllerUserId: interaction.user.id, textChannel: interaction.channel },
-            'Không tìm thấy voice channel để phát nhạc.'
-        );
-        return { error: '⚠️ Bạn cần vào một **Voice Channel** (hoặc bật treo voice 24/24 trước) để dùng lệnh phát nhạc!' };
+        return { error: '⚠️ Bạn cần vào một **Voice Channel** để dùng lệnh phát nhạc!' };
     }
 
     if (!state) {
         const player = createAudioPlayer();
-
         state = {
             guildId: interaction.guildId,
             client: interaction.client,
@@ -1359,39 +1269,26 @@ async function ensureGuildMusicState(interaction) {
             _generation: 0,
             _manualStopping: false,
             _notifiedMissingVoice: false,
+            _advancing: false,
             _cleanup: null
         };
 
-        player.on(AudioPlayerStatus.Idle, () => {
-            playNext(interaction.guildId, { forceAdvance: false }).catch(() => {});
-        });
-
+        player.on(AudioPlayerStatus.Idle, () => playNext(interaction.guildId, { forceAdvance: false }).catch(() => {}));
         player.on('error', err => {
             console.error('[Music] AudioPlayer error:', err.message || err);
             playNext(interaction.guildId, { forceAdvance: true }).catch(() => {});
         });
-
         guildQueues.set(interaction.guildId, state);
     } else {
         state.client = interaction.client || state.client;
         state.textChannel = interaction.channel;
         state._manualStopping = false;
-
-        if (!state.stay247) {
-            state.controllerUserId = interaction.user.id;
-            state.homeChannelId = targetVoiceChannel.id;
-        }
+        state.controllerUserId = interaction.user.id;
+        state.homeChannelId = targetVoiceChannel.id;
     }
 
-    const activeChannelId = state.stay247 && state.homeChannelId
-        ? state.homeChannelId
-        : targetVoiceChannel.id;
-
-    const connRes = await connectToVoiceChannelSafe(interaction.guild, activeChannelId, state);
-    if (connRes.error) {
-        return { error: connRes.error };
-    }
-
+    const connRes = await connectToVoiceChannelSafe(interaction.guild, targetVoiceChannel.id, state);
+    if (connRes.error) return { error: connRes.error };
     state.connection = connRes.connection;
     return { state };
 }
@@ -1403,14 +1300,13 @@ async function enqueueAndPlay(interaction, track) {
 
     if (spotifyParsed && (spotifyParsed.type === 'playlist' || spotifyParsed.type === 'album')) {
         const collection = await resolveSpotifyCollection(rawSource);
-        if (!collection || !Array.isArray(collection.tracks) || collection.tracks.length === 0) {
+        if (!collection?.tracks?.length) {
             return '⚠️ Không lấy được bài hát nào từ link Spotify này (hãy kiểm tra playlist có đang để Private không).';
         }
         return enqueueManyAndPlay(interaction, collection.tracks, collection.title);
     }
 
     const resolvedTrack = { ...track };
-
     if (spotifyParsed && spotifyParsed.type === 'track') {
         const resolvedName = await resolveSpotifyTrackTitle(rawSource);
         if (resolvedName) {
@@ -1419,10 +1315,10 @@ async function enqueueAndPlay(interaction, track) {
             resolvedTrack.sourceLabel = 'Spotify';
         }
     } else if (!isAnyUrl) {
-        const spotifyHit = await searchSpotifyTrackByQuery(rawSource);
-        if (spotifyHit?.title) {
-            resolvedTrack.title = spotifyHit.title;
-            resolvedTrack.streamSource = spotifyHit.title;
+        const hit = await searchSpotifyTrackByQuery(rawSource);
+        if (hit?.title) {
+            resolvedTrack.title = hit.title;
+            resolvedTrack.streamSource = hit.title;
             resolvedTrack.sourceLabel = 'Spotify';
         }
     }
@@ -1431,49 +1327,32 @@ async function enqueueAndPlay(interaction, track) {
     if (error) return error;
 
     const gen = state._generation || 0;
-
-    const enrichedTrack = {
-        ...resolvedTrack,
-        requesterId: interaction.user.id,
-        requesterTag: interaction.user.username
-    };
-
+    const enriched = { ...resolvedTrack, requesterId: interaction.user.id, requesterTag: interaction.user.username };
     const wasIdle = !state.current && state.queue.length === 0;
-    state.queue.push(enrichedTrack);
+    state.queue.push(enriched);
 
     if (wasIdle && state._generation === gen) {
         await playNext(interaction.guildId, { forceAdvance: true });
-        return `▶️ Đã thêm và đang phát trong <#${state.homeChannelId}>: **${enrichedTrack.title}** (bởi <@${interaction.user.id}>)`;
+        return `▶️ Đã thêm và đang phát trong <#${state.homeChannelId}>: **${enriched.title}** (bởi <@${interaction.user.id}>)`;
     }
-
-    return `➕ Đã thêm vào hàng đợi (#${state.queue.length}) tại <#${state.homeChannelId}>: **${enrichedTrack.title}** (bởi <@${interaction.user.id}>)`;
+    return `➕ Đã thêm vào hàng đợi (#${state.queue.length}) tại <#${state.homeChannelId}>: **${enriched.title}** (bởi <@${interaction.user.id}>)`;
 }
 
 async function enqueueManyAndPlay(interaction, tracks, playlistTitle = 'Spotify Playlist') {
-    if (!Array.isArray(tracks) || tracks.length === 0) {
-        return '⚠️ Không tìm thấy bài hát nào hợp lệ trong playlist này.';
-    }
-
+    if (!Array.isArray(tracks) || !tracks.length) return '⚠️ Không tìm thấy bài hát nào hợp lệ trong playlist này.';
     const { state, error } = await ensureGuildMusicState(interaction);
     if (error) return error;
 
     const gen = state._generation || 0;
-
-    const enrichedTracks = tracks.map(t => ({
-        ...t,
-        requesterId: interaction.user.id,
-        requesterTag: interaction.user.username
-    }));
-
+    const enriched = tracks.map(t => ({ ...t, requesterId: interaction.user.id, requesterTag: interaction.user.username }));
     const wasIdle = !state.current && state.queue.length === 0;
-    state.queue.push(...enrichedTracks);
+    state.queue.push(...enriched);
 
     if (wasIdle && state._generation === gen) {
         await playNext(interaction.guildId, { forceAdvance: true });
-        return `📑 Đã thêm **${enrichedTracks.length} bài** từ **${playlistTitle}** và đang phát tại <#${state.homeChannelId}>: **${enrichedTracks[0].title}** (bởi <@${interaction.user.id}>)`;
+        return `📑 Đã thêm **${enriched.length} bài** từ **${playlistTitle}** và đang phát tại <#${state.homeChannelId}>: **${enriched[0].title}**`;
     }
-
-    return `📑 Đã thêm **${enrichedTracks.length} bài** từ **${playlistTitle}** vào cuối hàng đợi tại <#${state.homeChannelId}> (tổng chờ: **${state.queue.length}** bài, bởi <@${interaction.user.id}>)`;
+    return `📑 Đã thêm **${enriched.length} bài** từ **${playlistTitle}** vào cuối hàng đợi (tổng chờ: **${state.queue.length}** bài).`;
 }
 
 async function syncPlaylist247Once(guildId, playlistUrl = DEFAULT_247_PLAYLIST_URL) {
@@ -1485,58 +1364,41 @@ async function syncPlaylist247Once(guildId, playlistUrl = DEFAULT_247_PLAYLIST_U
     }
 
     const collection = await resolveSpotifyCollection(playlistUrl);
-    if (!collection || !Array.isArray(collection.tracks) || collection.tracks.length === 0) {
-        return { addedCount: 0, total: 0 };
-    }
+    if (!collection?.tracks?.length) return { addedCount: 0, total: 0 };
 
     const newlyAdded = [];
     for (const track of collection.tracks) {
         const key = normalizeTrackKey(track.title);
         if (!key || watcher.knownTitles.has(key)) continue;
-
         watcher.knownTitles.add(key);
-        newlyAdded.push({
-            ...track,
-            requesterId: state.controllerUserId,
-            requesterTag: 'Spotify 24/7 Sync'
-        });
+        newlyAdded.push({ ...track, requesterId: state.controllerUserId, requesterTag: 'Spotify 24/7 Sync' });
     }
 
     if (newlyAdded.length > 0) {
         const wasIdle = !state.current && state.queue.length === 0;
         state.queue.push(...newlyAdded);
+        state.loopMode = (state.queue.length + (state.current ? 1 : 0)) > 1 ? 'all' : 'off';
 
         if (state.textChannel && state.textChannel.isTextBased()) {
             const previewNames = newlyAdded.slice(0, 5).map(t => `• **${t.title}**`).join('\n');
             const moreText = newlyAdded.length > 5 ? `\n...và **${newlyAdded.length - 5}** bài khác.` : '';
             state.textChannel
-                .send(`🆕 Phát hiện **${newlyAdded.length} bài mới** trong playlist **${collection.title}**, đã tự thêm vào hàng đợi:\n${previewNames}${moreText}`)
+                .send(`🆕 Phát hiện **${newlyAdded.length} bài mới** trong playlist **${collection.title}**:\n${previewNames}${moreText}`)
                 .catch(() => {});
         }
-
-        if (wasIdle) {
-            await playNext(guildId, { forceAdvance: true }).catch(() => {});
-        }
+        if (wasIdle) await playNext(guildId, { forceAdvance: true }).catch(() => {});
     }
 
-    return {
-        addedCount: newlyAdded.length,
-        total: collection.tracks.length,
-        title: collection.title
-    };
+    return { addedCount: newlyAdded.length, total: collection.tracks.length, title: collection.title };
 }
 
 async function startSong247(interaction, playlistUrl = DEFAULT_247_PLAYLIST_URL) {
     const guildId = interaction.guildId;
-    if (!guildId) {
-        return '⚠️ Lệnh này chỉ dùng được bên trong server.';
-    }
+    if (!guildId) return '⚠️ Lệnh này chỉ dùng được bên trong server.';
 
     const stayMsg = await setStay247(interaction, true);
     const state = guildQueues.get(guildId);
-    if (!state || !state.stay247) {
-        return stayMsg;
-    }
+    if (!state || !state.stay247) return stayMsg;
 
     setPersistedSong247(guildId, {
         enabled: true,
@@ -1546,11 +1408,8 @@ async function startSong247(interaction, playlistUrl = DEFAULT_247_PLAYLIST_URL)
         textChannelId: interaction.channelId
     });
 
-    state.loopMode = 'all';
-    stopPlaylist247Sync(guildId);
-
     const collection = await resolveSpotifyCollection(playlistUrl);
-    if (!collection || !Array.isArray(collection.tracks) || collection.tracks.length === 0) {
+    if (!collection?.tracks?.length) {
         return `${stayMsg}\n⚠️ Không đọc được bài hát nào từ playlist Spotify (kiểm tra playlist có đang để **Public** không).`;
     }
 
@@ -1560,12 +1419,10 @@ async function startSong247(interaction, playlistUrl = DEFAULT_247_PLAYLIST_URL)
         const key = normalizeTrackKey(track.title);
         if (!key || knownTitles.has(key)) continue;
         knownTitles.add(key);
-        initialTracks.push({
-            ...track,
-            requesterId: interaction.user.id,
-            requesterTag: 'Spotify 24/7'
-        });
+        initialTracks.push({ ...track, requesterId: interaction.user.id, requesterTag: 'Spotify 24/7' });
     }
+
+    state.loopMode = initialTracks.length > 1 ? 'all' : 'off';
 
     bumpStateGeneration(state);
     state.queue.splice(0, state.queue.length, ...initialTracks);
@@ -1575,73 +1432,39 @@ async function startSong247(interaction, playlistUrl = DEFAULT_247_PLAYLIST_URL)
         state._cleanup = null;
     }
 
-    const timer = setInterval(() => {
-        syncPlaylist247Once(guildId, playlistUrl).catch(err => {
-            console.error('[Song247 Sync] Lỗi:', err.message || err);
-        });
-    }, PLAYLIST_SYNC_INTERVAL_MS);
-
-    playlist247Watchers.set(guildId, {
-        timer,
-        url: playlistUrl,
-        knownTitles
-    });
-
+    startPlaylist247Watcher(guildId, playlistUrl, knownTitles);
     await playNext(guildId, { forceAdvance: true }).catch(() => {});
 
-    return (
-        `${stayMsg}\n` +
-        `🔁 Đã bật **Loop All** và phát **${initialTracks.length} bài** từ playlist **${collection.title}**.\n` +
-        `🔄 Bot sẽ tự động kiểm tra bài mới mỗi **5 phút** và cập nhật vào hàng đợi.`
-    );
+    const modeLine =
+        initialTracks.length <= 1
+            ? '⚠️ Spotify chỉ trả **1 bài** (có thể do giới hạn embed/region) nên tạm tắt **Loop All** để tránh lặp mãi 1 bài.'
+            : `🔁 Đã bật **Loop All** và nạp **${initialTracks.length} bài** từ **${collection.title}**.`;
+
+    return `${stayMsg}\n${modeLine}\n🔄 Tự động kiểm tra bài mới mỗi **5 phút**.`;
 }
 
 function handleSkipCommand(guildId, userId) {
     const state = guildQueues.get(guildId);
-    if (!state || !state.current) {
-        return { status: 'no_playing' };
-    }
-
+    if (!state || !state.current) return { status: 'no_playing' };
     const isRequester = state.current.requesterId === userId || state.controllerUserId === userId;
     state.skipVotes.add(userId);
-
     if (isRequester || state.skipVotes.size >= VOTE_THRESHOLD) {
         state.skipVotes.clear();
         playNext(guildId, { forceAdvance: true }).catch(() => {});
-        return {
-            status: 'skipped',
-            byRequester: isRequester
-        };
+        return { status: 'skipped', byRequester: isRequester };
     }
-
-    return {
-        status: 'voted',
-        votes: state.skipVotes.size,
-        needed: VOTE_THRESHOLD
-    };
+    return { status: 'voted', votes: state.skipVotes.size, needed: VOTE_THRESHOLD };
 }
 
 function handleStopCommand(guildId, userId) {
     const state = guildQueues.get(guildId);
-    if (!state) {
-        return { status: 'no_playing' };
-    }
-
+    if (!state) return { status: 'no_playing' };
     if (state.controllerUserId && state.controllerUserId !== userId) {
-        return {
-            status: 'not_controller',
-            controllerUserId: state.controllerUserId
-        };
+        return { status: 'not_controller', controllerUserId: state.controllerUserId };
     }
-
     const stayActive = Boolean(state.stay247);
     stopAndLeave(guildId, { force: false });
-
-    return {
-        status: 'stopped',
-        stayedInVoice: stayActive,
-        clearedOnly: stayActive
-    };
+    return { status: 'stopped', stayedInVoice: stayActive, clearedOnly: stayActive };
 }
 
 function stopAndLeave(guildId, { force = false } = {}) {
@@ -1654,20 +1477,12 @@ function stopAndLeave(guildId, { force = false } = {}) {
         state.current = null;
         state.skipVotes.clear();
         state.stopVotes.clear();
-
-        if (state._cleanup) {
-            state._cleanup();
-            state._cleanup = null;
-        }
-
+        if (state._cleanup) { state._cleanup(); state._cleanup = null; }
         try { state.player.stop(true); } catch {}
-
         state._manualStopping = false;
         if (state.homeChannelId && state.client) {
             const guild = state.client.guilds.cache.get(guildId);
-            if (guild) {
-                restoreHomeVoiceChannel(guild, state).catch(() => {});
-            }
+            if (guild) restoreHomeVoiceChannel(guild, state).catch(() => {});
         }
         return true;
     }
@@ -1681,12 +1496,7 @@ function stopAndLeave(guildId, { force = false } = {}) {
     state.current = null;
     state.skipVotes.clear();
     state.stopVotes.clear();
-
-    if (state._cleanup) {
-        state._cleanup();
-        state._cleanup = null;
-    }
-
+    if (state._cleanup) { state._cleanup(); state._cleanup = null; }
     try { state.player.stop(true); } catch {}
     try { state.connection?.destroy(); } catch {}
     guildQueues.delete(guildId);
@@ -1709,6 +1519,8 @@ module.exports = {
     enqueueManyAndPlay,
     syncPlaylist247Once,
     startSong247,
+    restoreSong247OnBoot,
+    isSong247Persisted,
     stopPlaylist247Sync,
     handleSkipCommand,
     handleStopCommand,
