@@ -21,9 +21,8 @@ module.exports = {
         await interaction.deferReply();
 
         if (mode === 'off') {
-            stopPlaylist247Sync(interaction.guildId);
-            const msg = await setStay247(interaction, false);
-            return interaction.editReply(`${msg}\n🛑 Đã dừng tự động cập nhật playlist 24/7.`);
+        const msg = await setStay247(interaction, false);
+        return interaction.editReply(msg);
         }
 
         const resultMsg = await startSong247(interaction, DEFAULT_247_PLAYLIST_URL);
