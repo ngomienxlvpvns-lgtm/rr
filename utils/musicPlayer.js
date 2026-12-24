@@ -19,9 +19,9 @@ const execFileAsync = promisify(execFile);
 
 const VOTE_THRESHOLD = 2;
 const PCM_BYTES_PER_SECOND = 48000 * 2 * 2; // 192,000 bytes/s (s16le 48kHz stereo)
-const MIN_FULL_SECONDS = 35; // Giữ mức buffer nhẹ RAM để tránh OOM/Killed trên host nhỏ
+const MIN_FULL_SECONDS = 5; // Chỉ cần có audio > 5s là phát luôn, không ép phải đủ 35s/full bài
 const MIN_FULL_BYTES = PCM_BYTES_PER_SECOND * MIN_FULL_SECONDS;
-const MIN_TRACK_DURATION_SECONDS = 120; // Ưu tiên bản full >= 2 phút
+const MIN_TRACK_DURATION_SECONDS = 0; // Nhận mọi độ dài bài hát
 
 const DEFAULT_247_PLAYLIST_URL = 'https://open.spotify.com/playlist/4NxYM4RyDCxL5wagqF7W9y';
 const PLAYLIST_SYNC_INTERVAL_MS = 5 * 60 * 1000; // Kiểm tra bài mới mỗi 5 phút
@@ -307,8 +307,62 @@ async function resolveSpotifyCollection(spotifyUrl) {
     }
 
     let collectionTitle = `Spotify ${parsed.type === 'album' ? 'Album' : 'Playlist'}`;
-    let tracks = [];
+    const mergedTracks = [];
+    const seenKeys = new Set();
 
+    const addTracks = list => {
+        for (const item of list) {
+            const key = normalizeTrackKey(item?.title);
+            if (!key || seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            mergedTracks.push(item);
+        }
+    };
+
+    // 1) Đọc từ Spotify Web API CÓ PHÂN TRANG (lấy TẤT CẢ bài, không giới hạn 100 bài)
+    try {
+        const token = await getSpotifyWebAccessToken();
+        if (token) {
+            // Lấy tên playlist/album
+            const metaRes = await fetch(
+                `https://api.spotify.com/v1/${parsed.type === 'playlist' ? 'playlists' : 'albums'}/${encodeURIComponent(parsed.id)}?fields=name`,
+                {
+                    headers: {
+                        Authorization: `Bearer ${token}`,
+                        'User-Agent': 'Mozilla/5.0'
+                    }
+                }
+            );
+            if (metaRes.ok) {
+                const metaJson = await metaRes.json();
+                if (metaJson?.name) collectionTitle = String(metaJson.name).trim();
+            }
+
+            let nextUrl =
+                parsed.type === 'playlist'
+                    ? `https://api.spotify.com/v1/playlists/${encodeURIComponent(parsed.id)}/tracks?limit=100&offset=0`
+                    : `https://api.spotify.com/v1/albums/${encodeURIComponent(parsed.id)}/tracks?limit=50&offset=0`;
+
+            let pageCount = 0;
+            while (nextUrl && pageCount < 30) {
+                pageCount++;
+                const apiRes = await fetch(nextUrl, {
+                    headers: {
+                        Authorization: `Bearer ${token}`,
+                        'User-Agent': 'Mozilla/5.0'
+                    }
+                });
+                if (!apiRes.ok) break;
+                const apiJson = await apiRes.json();
+                addTracks(collectTracksFromEntity({ tracks: apiJson }));
+                nextUrl = apiJson?.next || null;
+            }
+        }
+    } catch (err) {
+        console.warn('[Spotify API] Lỗi phân trang:', err.message || err);
+    }
+
+    // 2) Gom thêm từ Embed (trường hợp API bị chặn hoặc trả thiếu)
     try {
         const embedUrl = `https://open.spotify.com/embed/${parsed.type}/${parsed.id}${parsed.queryPart}`;
         const res = await fetch(embedUrl, {
@@ -328,39 +382,13 @@ async function resolveSpotifyCollection(spotifyUrl) {
                     collectionTitle = String(entity.name || entity.title).trim();
                 }
 
-                tracks = collectTracksFromEntity(entity);
+                addTracks(collectTracksFromEntity(entity));
             }
         }
     } catch {}
 
-    // Nếu embed chỉ trả 0 hoặc 1 bài (dễ bị kẹt lặp 1 bài), thử lấy thêm từ Web API ẩn danh
-    if (tracks.length <= 1) {
-        try {
-            const token = await getSpotifyWebAccessToken();
-            if (token) {
-                const endpoint =
-                    parsed.type === 'playlist'
-                        ? `https://api.spotify.com/v1/playlists/${encodeURIComponent(parsed.id)}/tracks?limit=100`
-                        : `https://api.spotify.com/v1/albums/${encodeURIComponent(parsed.id)}/tracks?limit=50`;
-                const apiRes = await fetch(endpoint, {
-                    headers: {
-                        Authorization: `Bearer ${token}`,
-                        'User-Agent': 'Mozilla/5.0'
-                    }
-                });
-                if (apiRes.ok) {
-                    const apiJson = await apiRes.json();
-                    const apiTracks = collectTracksFromEntity({ tracks: apiJson });
-                    if (apiTracks.length > tracks.length) {
-                        tracks = apiTracks;
-                    }
-                }
-            }
-        } catch {}
-    }
-
-    // Dự phòng cuối: bóc track IDs từ trang web đầy đủ
-    if (tracks.length <= 1) {
+    // 3) Nếu vẫn <= 1 bài, bóc TẤT CẢ track IDs từ HTML trang web (không giới hạn 50)
+    if (mergedTracks.length <= 1) {
         try {
             const webUrl = `https://open.spotify.com/${parsed.type}/${parsed.id}${parsed.queryPart}`;
             const webRes = await fetch(webUrl, {
@@ -377,33 +405,32 @@ async function resolveSpotifyCollection(spotifyUrl) {
                     [...webHtml.matchAll(/open\.spotify\.com\/track\/([a-zA-Z0-9]+)/g)].map(m => m[1])
                 )];
 
-                const webTracks = [];
-                const seen = new Set();
-                for (const trackId of trackIds.slice(0, 50)) {
-                    const resolvedName = await resolveSpotifyTrackTitle(`https://open.spotify.com/track/${trackId}`);
-                    const key = normalizeTrackKey(resolvedName);
-                    if (resolvedName && key && !seen.has(key)) {
-                        seen.add(key);
-                        webTracks.push({
-                            title: resolvedName,
-                            streamSource: resolvedName,
-                            sourceLabel: 'Spotify'
-                        });
+                // Chạy theo lô 5 bài để nhanh hơn
+                for (let i = 0; i < trackIds.length; i += 5) {
+                    const batch = trackIds.slice(i, i + 5);
+                    const names = await Promise.all(
+                        batch.map(id => resolveSpotifyTrackTitle(`https://open.spotify.com/track/${id}`))
+                    );
+                    for (const resolvedName of names) {
+                        if (resolvedName) {
+                            addTracks([{
+                                title: resolvedName,
+                                streamSource: resolvedName,
+                                sourceLabel: 'Spotify'
+                            }]);
+                        }
                     }
-                }
-                if (webTracks.length > tracks.length) {
-                    tracks = webTracks;
                 }
             }
         } catch {}
     }
 
-    console.log(`[Spotify] "${collectionTitle}" -> đọc được ${tracks.length} bài.`);
+    console.log(`[Spotify] "${collectionTitle}" -> Đã gom TỔNG CỘNG ${mergedTracks.length} bài.`);
 
     return {
         type: parsed.type,
         title: collectionTitle,
-        tracks
+        tracks: mergedTracks
     };
 }
 
@@ -1167,7 +1194,7 @@ async function playNext(guildId, { forceAdvance = false } = {}) {
         if (!forceAdvance && state.loopMode === 'single' && state.current) {
             nextTrack = state.current;
         } else {
-            if (state.loopMode === 'all' && state.current) {
+            if (state.loopMode === 'all' && state.current && state.queue.length > 0) {
                 state.queue.push(state.current);
             }
             nextTrack = state.queue.shift() || null;
