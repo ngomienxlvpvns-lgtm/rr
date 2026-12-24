@@ -1026,11 +1026,6 @@ async function setStay247(interaction, enabled, targetChannel = null) {
 
     let state = guildQueues.get(guild.id);
 
-    if (mode === 'off') {
-        const msg = await setStay247(interaction, false);
-        return interaction.editReply(msg);
-    }
-
     if (!enabled) {
         stopPlaylist247Sync(guild.id);
         if (!state) {
